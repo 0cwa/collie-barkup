@@ -1,5 +1,9 @@
 # Collie Barkup backup service v1
 
+For opt-in per-account namespaces, recovery, and privacy limits, see
+[Per-account backup isolation](PER-ACCOUNT-DESIGN.md). Legacy v1 pairings share
+one namespace and do not isolate accounts.
+
 Collie Barkup is a standalone Rust service for receiving and restoring encrypted archive bytes. It does not interpret `main` or metadata. It validates the local archive `files` manifest so media references remain intact.
 
 ## Storage
