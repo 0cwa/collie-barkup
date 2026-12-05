@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Extension, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -175,6 +175,10 @@ enum PairCommand {
     Create {
         #[arg(long)]
         url: Option<String>,
+        #[arg(long)]
+        isolated: bool,
+        #[arg(long, conflicts_with = "isolated")]
+        restore_device: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -199,6 +203,10 @@ struct AuthFile {
     #[serde(default)]
     labels: BTreeMap<String, String>,
     bootstrap: BTreeMap<String, u64>,
+    #[serde(default)]
+    bootstrap_namespaces: BTreeMap<String, String>,
+    #[serde(default)]
+    device_namespaces: BTreeMap<String, String>,
 }
 struct Auth {
     static_token: Option<String>,
@@ -263,7 +271,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     match cli.command {
         Command::Pair {
-            command: PairCommand::Create { url },
+            command:
+                PairCommand::Create {
+                    url,
+                    isolated,
+                    restore_device,
+                },
         } => {
             let token = random(32);
             let url = url
@@ -277,7 +290,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut a = auth_read(&auth).await?;
             prune_bootstrap(&mut a);
             let expires = unix_seconds() + 600;
-            a.bootstrap.insert(hash(&token), expires);
+            let digest = hash(&token);
+            if isolated {
+                let namespace = random(32);
+                init_layout(&root.join("accounts").join(&namespace)).await?;
+                a.bootstrap_namespaces.insert(digest.clone(), namespace);
+            } else if let Some(id) = restore_device {
+                let namespace = a
+                    .device_namespaces
+                    .get(&id)
+                    .ok_or("unknown isolated device")?;
+                open_cap_dir(&root.join("accounts").join(namespace))?;
+                a.bootstrap_namespaces
+                    .insert(digest.clone(), namespace.clone());
+            }
+            a.bootstrap.insert(digest, expires);
             auth_write(&auth, &a).await?;
             println!(
                 "{}",
@@ -338,6 +365,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cleanup_temporary_writes(&app)?;
             let active = live_uploads(&app).await?;
             expire_stages(&app, &active)?;
+            let state = auth_read(&app.auth).await?;
+            let namespaces: HashSet<_> = state
+                .device_namespaces
+                .values()
+                .chain(state.bootstrap_namespaces.values())
+                .collect();
+            for namespace in namespaces {
+                let mut scoped = app.clone();
+                scoped.root = root.join("accounts").join(namespace);
+                scoped.cap_root = Arc::new(open_cap_dir(&scoped.root)?);
+                cleanup_temporary_writes(&scoped)?;
+                let active = live_uploads(&scoped).await?;
+                expire_stages(&scoped, &active)?;
+            }
             let router = routes(app);
             let bind = env::var("BARKUP_BIND").unwrap_or_else(|_| "127.0.0.1:18082".into());
             let addr: SocketAddr = bind.parse()?;
@@ -391,7 +432,7 @@ fn routes(app: App) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), authorize))
         .with_state(app)
 }
-async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Response {
+async fn authorize(State(app): State<App>, mut req: Request<Body>, next: Next) -> Response {
     let p = req.uri().path();
     if p == "/health" {
         return next.run(req).await;
@@ -400,6 +441,7 @@ async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Re
         return StatusCode::BAD_REQUEST.into_response();
     }
     if p == "/v1/pair/redeem" {
+        req.extensions_mut().insert(app);
         return no_store(next.run(req).await);
     }
     let supplied = req
@@ -417,6 +459,7 @@ async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Re
             .unwrap_u8()
             == 1
         {
+            req.extensions_mut().insert(app);
             return no_store(next.run(req).await);
         }
     }
@@ -425,9 +468,18 @@ async fn authorize(State(app): State<App>, req: Request<Body>, next: Next) -> Re
         Ok(x) => x,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if a.devices.iter().any(|(id, stored)| {
-        stored.as_bytes().ct_eq(digest.as_bytes()).unwrap_u8() == 1 && !a.revoked.contains(id)
+    if let Some((id, _)) = a.devices.iter().find(|(id, stored)| {
+        stored.as_bytes().ct_eq(digest.as_bytes()).unwrap_u8() == 1 && !a.revoked.contains(*id)
     }) {
+        let mut scoped = app;
+        if let Some(namespace) = a.device_namespaces.get(id) {
+            scoped.root = scoped.root.join("accounts").join(namespace);
+            scoped.cap_root = match open_cap_dir(&scoped.root) {
+                Ok(dir) => Arc::new(dir),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
+        req.extensions_mut().insert(scoped);
         return no_store(next.run(req).await);
     }
     StatusCode::FORBIDDEN.into_response()
@@ -437,7 +489,7 @@ fn no_store(mut r: Response) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
-async fn redeem(State(app): State<App>, Json(body): Json<Redeem>) -> Response {
+async fn redeem(Extension(app): Extension<App>, Json(body): Json<Redeem>) -> Response {
     let label = match body.label.as_deref() {
         Some(value) if !valid_label(value) => return StatusCode::BAD_REQUEST.into_response(),
         Some(value) => value.to_owned(),
@@ -462,7 +514,11 @@ async fn redeem(State(app): State<App>, Json(body): Json<Redeem>) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     a.bootstrap.remove(&h);
+    let namespace = a.bootstrap_namespaces.remove(&h);
     let id = random(12);
+    if let Some(namespace) = namespace {
+        a.device_namespaces.insert(id.clone(), namespace);
+    }
     let token = random(32);
     a.devices.insert(id.clone(), hash(&token));
     a.labels.insert(id.clone(), label.clone());
@@ -479,7 +535,7 @@ async fn redeem(State(app): State<App>, Json(body): Json<Redeem>) -> Response {
         .into_response(),
     )
 }
-async fn inventory(State(a): State<App>) -> Response {
+async fn inventory(Extension(a): Extension<App>) -> Response {
     let _g = a.serial.lock().await;
     let mut files = BTreeMap::new();
     let base = a.root.join("SignalBackups/files");
@@ -489,7 +545,7 @@ async fn inventory(State(a): State<App>) -> Response {
     no_store(Json(json!({"files":files})).into_response())
 }
 async fn file_put(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path((shard, name)): Path<(String, String)>,
     body: bytes::Bytes,
 ) -> Response {
@@ -532,7 +588,7 @@ async fn file_put(
     StatusCode::CREATED.into_response()
 }
 async fn file_get(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path((shard, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
@@ -602,7 +658,7 @@ async fn streamed_file(mut file: fs::File, headers: &HeaderMap) -> Response {
     }
     no_store(r)
 }
-async fn upload_start(State(a): State<App>, Json(req): Json<StartUpload>) -> Response {
+async fn upload_start(Extension(a): Extension<App>, Json(req): Json<StartUpload>) -> Response {
     if !valid_filename(&req.name) || req.length == 0 {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -611,7 +667,7 @@ async fn upload_start(State(a): State<App>, Json(req): Json<StartUpload>) -> Res
 }
 
 async fn snapshot_member_upload_start(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path((ts, member)): Path<(String, String)>,
     Json(req): Json<SnapshotMemberUpload>,
 ) -> Response {
@@ -707,7 +763,7 @@ fn decode_upload_state(bytes: &[u8]) -> std::io::Result<UploadState> {
     Ok(state)
 }
 
-async fn upload_head(State(a): State<App>, Path(id): Path<String>) -> Response {
+async fn upload_head(Extension(a): Extension<App>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -726,7 +782,7 @@ async fn upload_head(State(a): State<App>, Path(id): Path<String>) -> Response {
 }
 
 async fn upload_patch(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: bytes::Bytes,
@@ -812,7 +868,7 @@ async fn upload_patch(
         .into_response()
 }
 
-async fn upload_commit(State(a): State<App>, Path(id): Path<String>) -> Response {
+async fn upload_commit(Extension(a): Extension<App>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -919,7 +975,7 @@ fn complete_upload(a: &App, dir: &FsPath, status: StatusCode) -> Response {
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn snapshots(State(a): State<App>) -> Response {
+async fn snapshots(Extension(a): Extension<App>) -> Response {
     let base = a.root.join("SignalBackups");
     let mut v = Vec::new();
     let Ok(dir) = rooted_dir(&a.cap_root, &a.root, &base) else {
@@ -950,7 +1006,7 @@ async fn snapshots(State(a): State<App>) -> Response {
     v.sort_by(|x, y| y.cmp(x));
     no_store(Json(json!(v)).into_response())
 }
-async fn snapshot_start(State(a): State<App>, Path(ts): Path<String>) -> Response {
+async fn snapshot_start(Extension(a): Extension<App>, Path(ts): Path<String>) -> Response {
     if !valid_ts(&ts) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -971,7 +1027,7 @@ async fn snapshot_start(State(a): State<App>, Path(ts): Path<String>) -> Respons
     no_store(StatusCode::CREATED.into_response())
 }
 async fn snapshot_member(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path((ts, member)): Path<(String, String)>,
     body: bytes::Bytes,
 ) -> Response {
@@ -1008,7 +1064,7 @@ async fn snapshot_member(
     no_store(StatusCode::NO_CONTENT.into_response())
 }
 async fn snapshot_get(
-    State(a): State<App>,
+    Extension(a): Extension<App>,
     Path((ts, member)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
@@ -1025,7 +1081,7 @@ async fn snapshot_get(
     };
     streamed_file(file, &headers).await
 }
-async fn snapshot_finalize(State(a): State<App>, Path(ts): Path<String>) -> Response {
+async fn snapshot_finalize(Extension(a): Extension<App>, Path(ts): Path<String>) -> Response {
     if !valid_ts(&ts) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1121,7 +1177,7 @@ fn apply_retention(a: &App) -> Result<(), std::io::Error> {
     }
     Ok(())
 }
-async fn prune(State(a): State<App>) -> Response {
+async fn prune(Extension(a): Extension<App>) -> Response {
     let _g = a.serial.lock().await;
     let active = match live_uploads(&a).await {
         Ok(active) => active,
@@ -1247,6 +1303,14 @@ async fn auth_read(a: &Auth) -> Result<AuthFile, std::io::Error> {
                 .map_err(|_| std::io::Error::other("invalid auth state"))?;
             if state.devices.values().any(|h| !valid_hash(h))
                 || state.bootstrap.iter().any(|(h, _)| !valid_hash(h))
+                || state
+                    .bootstrap_namespaces
+                    .iter()
+                    .any(|(h, ns)| !state.bootstrap.contains_key(h) || !valid_namespace(ns))
+                || state
+                    .device_namespaces
+                    .iter()
+                    .any(|(id, ns)| !state.devices.contains_key(id) || !valid_namespace(ns))
                 || state
                     .devices
                     .keys()
@@ -1405,9 +1469,14 @@ fn unix_seconds() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+fn valid_namespace(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 fn prune_bootstrap(a: &mut AuthFile) {
     let now = unix_seconds();
     a.bootstrap.retain(|_, expires| *expires > now);
+    a.bootstrap_namespaces
+        .retain(|h, _| a.bootstrap.contains_key(h));
 }
 fn valid_ts(s: &str) -> bool {
     if s.len() != 19
@@ -1687,6 +1756,18 @@ async fn quota(a: &App, add: u64) -> Result<(), ()> {
         for entry in dir.entries().map_err(|_| ())? {
             let entry = entry.map_err(|_| ())?;
             let name = entry.file_name();
+            // Account namespaces have independent quotas. Including them in the
+            // legacy quota would also reveal their usage to a legacy client.
+            if rel.as_os_str().is_empty() {
+                let name_str = name.to_string_lossy();
+                if name == "accounts"
+                    || name_str == ".devices.json"
+                    || name_str == ".devices.json.lock"
+                    || (name_str.starts_with(".devices-") && name_str.ends_with(".tmp"))
+                {
+                    continue;
+                }
+            }
             let kind = entry.file_type().map_err(|_| ())?;
             if kind.is_symlink() {
                 return Err(());
@@ -2070,6 +2151,32 @@ mod tests {
     use http::Request;
     use serde_json::Value;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn legacy_quota_does_not_count_isolated_account_storage() {
+        let root = env::temp_dir().join(format!("barkup-quota-isolation-{}", random(14)));
+        init_layout(&root).await.unwrap();
+        let other = root.join("accounts").join("unrelated");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("data"), vec![0; 8192]).unwrap();
+        std::fs::write(root.join(".devices.json"), vec![0; 8192]).unwrap();
+        let cap = Arc::new(open_cap_dir(&root).unwrap());
+        let app = App {
+            root: root.clone(),
+            cap_root: cap.clone(),
+            auth: Arc::new(Auth {
+                static_token: None,
+                state: root.join(".devices.json"),
+                cap_state: cap,
+                lock: Mutex::new(()),
+            }),
+            serial: Arc::new(Mutex::new(())),
+            max: 4096,
+            retention: 2,
+        };
+        assert!(quota(&app, 1).await.is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn test_app() -> (Router, PathBuf) {
         let root = env::temp_dir().join(format!("barkup-test-{}", random(14)));

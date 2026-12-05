@@ -976,3 +976,156 @@ fn live_pairing_resume_restore_auth_and_revocation() {
         std::fs::remove_dir_all(state_target).unwrap();
     }
 }
+
+#[test]
+fn isolated_pairings_keep_media_and_uploads_separate_after_restart_and_revocation() {
+    let data = tmp_data();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let mut server = start(&data, &addr);
+    wait_ready(&mut server, &addr);
+    let enroll = || -> Value {
+        let output = cli(&data, &["pair", "create", "--isolated"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bootstrap: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let body = json!({"token": bootstrap["token"]}).to_string();
+        let (status, _, bytes) = request(
+            &addr,
+            "POST",
+            "/v1/pair/redeem",
+            None,
+            body.as_bytes(),
+            &[("Content-Type", "application/json")],
+        );
+        assert_eq!(status, 200);
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let first = enroll();
+    let second = enroll();
+    let a = first["token"].as_str().unwrap();
+    let b = second["token"].as_str().unwrap();
+    let name = "ab".repeat(32);
+    let path = format!("/v1/files/ab/{name}");
+    assert_eq!(request(&addr, "PUT", &path, Some(a), b"first", &[]).0, 201);
+    assert_eq!(request(&addr, "GET", &path, Some(b), b"", &[]).0, 404);
+    assert_eq!(request(&addr, "PUT", &path, Some(b), b"second", &[]).0, 201);
+    let snapshot = "/v1/snapshots/2026-11-27-08-00-00";
+    for (token, content) in [(a, b"account-a".as_slice()), (b, b"account-b".as_slice())] {
+        assert_eq!(
+            request(&addr, "POST", snapshot, Some(token), b"", &[]).0,
+            201
+        );
+        for (member, bytes) in [
+            ("main", content),
+            ("metadata", b"metadata".as_slice()),
+            ("files", b"".as_slice()),
+        ] {
+            assert_eq!(
+                request(
+                    &addr,
+                    "PUT",
+                    &format!("{snapshot}/{member}"),
+                    Some(token),
+                    bytes,
+                    &[]
+                )
+                .0,
+                204
+            );
+        }
+        assert_eq!(
+            request(
+                &addr,
+                "POST",
+                &format!("{snapshot}/finalize"),
+                Some(token),
+                b"",
+                &[]
+            )
+            .0,
+            201
+        );
+    }
+    assert_eq!(
+        request(&addr, "GET", &format!("{snapshot}/main"), Some(a), b"", &[]).2,
+        b"account-a"
+    );
+    assert_eq!(
+        request(&addr, "GET", &format!("{snapshot}/main"), Some(b), b"", &[]).2,
+        b"account-b"
+    );
+    let body = json!({"name": "cd".repeat(32), "length": 5}).to_string();
+    let (status, _, response) = request(
+        &addr,
+        "POST",
+        "/v1/uploads",
+        Some(a),
+        body.as_bytes(),
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(status, 201);
+    let upload: Value = serde_json::from_slice(&response).unwrap();
+    let upload_path = format!("/v1/uploads/{}", upload["id"].as_str().unwrap());
+    assert_eq!(
+        request(&addr, "HEAD", &upload_path, Some(b), b"", &[]).0,
+        404
+    );
+    stop(server);
+    let mut server = start(&data, &addr);
+    wait_ready(&mut server, &addr);
+    assert_eq!(request(&addr, "GET", &path, Some(a), b"", &[]).2, b"first");
+    assert_eq!(request(&addr, "GET", &path, Some(b), b"", &[]).2, b"second");
+    let result = cli(
+        &data,
+        &["devices", "revoke", first["device_id"].as_str().unwrap()],
+    );
+    assert!(result.status.success());
+    assert_eq!(request(&addr, "GET", &path, Some(a), b"", &[]).0, 403);
+    assert_eq!(request(&addr, "GET", &path, Some(b), b"", &[]).2, b"second");
+    let restored = cli(
+        &data,
+        &[
+            "pair",
+            "create",
+            "--restore-device",
+            first["device_id"].as_str().unwrap(),
+        ],
+    );
+    assert!(restored.status.success());
+    let bootstrap: Value = serde_json::from_slice(&restored.stdout).unwrap();
+    let body = json!({"token": bootstrap["token"]}).to_string();
+    let (status, _, bytes) = request(
+        &addr,
+        "POST",
+        "/v1/pair/redeem",
+        None,
+        body.as_bytes(),
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(status, 200);
+    let restored: Value = serde_json::from_slice(&bytes).unwrap();
+    let recovered_token = restored["token"].as_str().unwrap();
+    assert_eq!(
+        request(&addr, "GET", &path, Some(recovered_token), b"", &[]).2,
+        b"first"
+    );
+    assert_eq!(
+        request(
+            &addr,
+            "GET",
+            &format!("{snapshot}/main"),
+            Some(recovered_token),
+            b"",
+            &[]
+        )
+        .2,
+        b"account-a"
+    );
+    stop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
