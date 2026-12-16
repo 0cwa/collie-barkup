@@ -1,0 +1,95 @@
+name: Nightly
+on:
+  schedule:
+    - cron: '15 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  check-needed:
+    name: Check whether main changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 2
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = schedule ]; then
+            ts=$(git show -s --format=%ct HEAD)
+            cutoff=$(date -d '25 hours ago' +%s)
+            if [ "$ts" -lt "$cutoff" ]; then
+              echo "Nothing new on main in the last 25 hours." >> "$GITHUB_STEP_SUMMARY"
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  properties:
+    name: Property tests with fresh seeds
+    needs: check-needed
+    if: needs.check-needed.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-needed.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run 5,000-case property tests (fresh seed)
+        env:
+          COLLIE_PROPERTY_SEED: ${{ github.run_id }}
+          COLLIE_PROPERTY_RUNS: 5000
+        run: |
+          set -euo pipefail
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          cargo test --locked --all-targets | tee "$out"
+          passed=$(grep -oE '[0-9]+ passed' "$out" | awk '{s+=$1} END {print s+0}')
+          test "$passed" -gt 0
+
+  report:
+    name: Keep one issue for a failing night
+    needs: [check-needed, properties]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.check-needed.outputs.run == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.check-needed.outputs.commit }}
+          FAILED: ${{ needs.properties.result == 'failure' }}
+          PASSED: ${{ needs.properties.result == 'success' }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title='Nightly checks are failing'
+          issue=$(gh issue list --state open --author 'github-actions[bot]' --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ "$FAILED" = true ]; then
+            text="Nightly property checks failed on ${COMMIT:-main}: $RUN (reproduce locally with COLLIE_PROPERTY_SEED=${GITHUB_RUN_ID})."
+            if [ -n "$issue" ]; then gh issue comment "$issue" --body "$text"; else gh issue create --title "$title" --body "$text"; fi
+          elif [ "$PASSED" = true ] && [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "Passing again on $COMMIT: $RUN"
+          fi
