@@ -2780,4 +2780,54 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn property_config() -> (u64, usize) {
+        let seed = std::env::var("COLLIE_PROPERTY_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20261216);
+        let runs = std::env::var("COLLIE_PROPERTY_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        (seed, runs)
+    }
+
+    #[test]
+    fn property_manifest_and_varint_parsers_fail_closed_on_random_bytes() {
+        let (seed, runs) = property_config();
+        let mut rng = seed;
+        for case in 0..runs {
+            let len = (splitmix64(&mut rng) % 160) as usize;
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push((splitmix64(&mut rng) & 0xFF) as u8);
+            }
+            let mut idx = 0usize;
+            if read_varint(&bytes, &mut idx).is_ok() {
+                assert!(
+                    idx <= bytes.len(),
+                    "seed={seed} case={case}: varint overran buffer"
+                );
+            }
+            // Arbitrary random bytes must never panic validate_manifest or decode_upload_state.
+            let _ = validate_manifest(&bytes);
+            let _ = decode_upload_state(&bytes);
+            // Any manifest with a non-empty body that has an invalid varint prefix must fail closed.
+            let mut bad_varint = vec![0xFFu8; 12];
+            bad_varint.extend_from_slice(&bytes);
+            assert!(
+                validate_manifest(&bad_varint).is_err(),
+                "seed={seed} case={case}: overlong varint must fail closed"
+            );
+        }
+    }
 }
