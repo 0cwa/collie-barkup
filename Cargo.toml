@@ -10,6 +10,7 @@ name = "collie-barkup"
 path = "src/main.rs"
 
 [dependencies]
+hmac = "0.12"
 base64 = "0.22"
 if-addrs = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }

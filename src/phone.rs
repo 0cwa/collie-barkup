@@ -167,6 +167,26 @@ pub async fn offer(auth: &Auth) -> io::Result<(Vec<String>, String)> {
 
 pub fn start(auth: &Auth, port: u16, router: Router) -> io::Result<()> {
     let tls = Identity::load(auth, true)?.acceptor()?;
+    if let Some(key) = crate::tunnel::key()? {
+        let backend = tls.clone();
+        let app = router.clone();
+        tokio::spawn(async move {
+            let key = Arc::new(key);
+            loop {
+                if let Ok(listener) = TcpListener::bind("127.0.0.1:18084").await {
+                    serve(
+                        listener,
+                        backend.clone(),
+                        app.clone(),
+                        Arc::new(Semaphore::new(4)),
+                        Some(key.clone()),
+                    )
+                    .await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
     tokio::spawn(async move {
         let mut listeners = HashMap::<Ipv4Addr, tokio::task::JoinHandle<()>>::new();
         let limit = Arc::new(Semaphore::new(32));
@@ -186,7 +206,13 @@ pub fn start(auth: &Auth, port: u16, router: Router) -> io::Result<()> {
                 if let Ok(listener) = TcpListener::bind((ip, port)).await {
                     listeners.insert(
                         ip,
-                        tokio::spawn(serve(listener, tls.clone(), router.clone(), limit.clone())),
+                        tokio::spawn(serve(
+                            listener,
+                            tls.clone(),
+                            router.clone(),
+                            limit.clone(),
+                            None,
+                        )),
                     );
                 }
             }
@@ -196,11 +222,17 @@ pub fn start(auth: &Auth, port: u16, router: Router) -> io::Result<()> {
     Ok(())
 }
 
-async fn serve(listener: TcpListener, tls: TlsAcceptor, router: Router, limit: Arc<Semaphore>) {
+async fn serve(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    router: Router,
+    limit: Arc<Semaphore>,
+    key: Option<Arc<String>>,
+) {
     let mut connections = JoinSet::new();
-    while let Ok((socket, peer)) = listener.accept().await {
+    while let Ok((mut socket, peer)) = listener.accept().await {
         while connections.try_join_next().is_some() {}
-        if !matches!(peer.ip(), IpAddr::V4(ip) if private(ip)) {
+        if key.is_none() && !matches!(peer.ip(), IpAddr::V4(ip) if private(ip)) {
             continue;
         }
         let Ok(permit) = limit.clone().try_acquire_owned() else {
@@ -208,8 +240,21 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, router: Router, limit: A
         };
         let tls = tls.clone();
         let service = TowerToHyperService::new(router.clone());
+        let key = key.clone();
         connections.spawn(async move {
             let _permit = permit;
+            if let Some(key) = key {
+                if !matches!(
+                    timeout(
+                        Duration::from_secs(3),
+                        crate::tunnel::authenticate(&mut socket, &key)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+            }
             if let Ok(Ok(stream)) = timeout(Duration::from_secs(10), tls.accept(socket)).await {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .timer(hyper_util::rt::TokioTimer::new())
