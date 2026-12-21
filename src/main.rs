@@ -53,12 +53,27 @@ async fn init_layout(root: &FsPath) -> Result<(), std::io::Error> {
     }
     Ok(())
 }
-fn open_cap_dir(path: &FsPath) -> Result<CapDir, std::io::Error> {
+fn volume_root(path: &FsPath) -> std::io::Result<&FsPath> {
     if !path.is_absolute() {
         return Err(std::io::Error::other("directory path must be absolute"));
     }
-    let mut dir = CapDir::open_ambient_dir("/", ambient_authority())?;
-    for component in path.components() {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(std::io::Error::other("expected a local drive path"));
+        }
+    }
+    path.ancestors()
+        .last()
+        .ok_or_else(|| std::io::Error::other("missing filesystem root"))
+}
+fn open_cap_dir(path: &FsPath) -> Result<CapDir, std::io::Error> {
+    let root = volume_root(path)?;
+    let mut dir = CapDir::open_ambient_dir(root, ambient_authority())?;
+    for component in path.strip_prefix(root).expect("ancestor").components() {
         match component {
             std::path::Component::RootDir => {}
             std::path::Component::Normal(name) => dir = dir.open_dir_nofollow(name)?,
@@ -69,11 +84,9 @@ fn open_cap_dir(path: &FsPath) -> Result<CapDir, std::io::Error> {
     Ok(dir)
 }
 fn create_cap_dir_path(path: &FsPath) -> Result<CapDir, std::io::Error> {
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("directory path must be absolute"));
-    }
-    let mut dir = CapDir::open_ambient_dir("/", ambient_authority())?;
-    for component in path.components() {
+    let root = volume_root(path)?;
+    let mut dir = CapDir::open_ambient_dir(root, ambient_authority())?;
+    for component in path.strip_prefix(root).expect("ancestor").components() {
         let std::path::Component::Normal(name) = component else {
             if matches!(component, std::path::Component::RootDir) {
                 continue;
@@ -104,15 +117,16 @@ fn absolute_configured_path(path: &FsPath) -> Result<PathBuf, std::io::Error> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut result = PathBuf::from("/");
-    for component in source.components() {
+    let root = volume_root(&source)?;
+    let mut result = root.to_path_buf();
+    for component in source.strip_prefix(root).expect("ancestor").components() {
         match component {
             std::path::Component::RootDir | std::path::Component::CurDir => {}
             std::path::Component::Normal(name) => result.push(name),
             _ => return Err(std::io::Error::other("invalid configured directory path")),
         }
     }
-    if result == FsPath::new("/") {
+    if result == root {
         return Err(std::io::Error::other(
             "configured directory cannot be the filesystem root",
         ));
@@ -1394,7 +1408,7 @@ async fn auth_write(a: &Auth, state: &AuthFile) -> Result<(), std::io::Error> {
                 Err(error) => return Err(error),
             }
             a.cap_state.rename(&tmp, &a.cap_state, leaf)?;
-            a.cap_state.open(".")?.into_std().sync_all()?;
+            sync_dir(&a.cap_state)?;
             Ok::<(), std::io::Error>(())
         })();
         if result.is_err() {
@@ -1625,7 +1639,15 @@ fn create_child_dir(parent: &CapDir, leaf: &std::ffi::OsStr) -> Result<(), std::
     Ok(())
 }
 fn sync_dir(dir: &CapDir) -> std::io::Result<()> {
-    dir.open(".")?.into_std().sync_all()
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // FlushFileBuffers requires a writable handle, including on NTFS directories.
+        use cap_fs_ext::OpenOptionsMaybeDirExt;
+        options.write(true).maybe_dir(true);
+    }
+    dir.open_with(".", &options)?.into_std().sync_all()
 }
 fn cap_rename(
     root: &CapDir,
@@ -1738,7 +1760,7 @@ fn atomic_write_rooted(
                 ));
             }
             parent.rename(&temp, &parent, &leaf)?;
-            parent.open(".")?.into_std().sync_all()?;
+            sync_dir(&parent)?;
             Ok(())
         })();
         if result.is_err() {
