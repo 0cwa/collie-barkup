@@ -1,3 +1,5 @@
+mod phone;
+mod tunnel;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Extension, Path, Request, State},
@@ -189,6 +191,8 @@ enum PairCommand {
     Create {
         #[arg(long)]
         url: Option<String>,
+        #[arg(long, conflicts_with = "url")]
+        phone: bool,
         #[arg(long)]
         isolated: bool,
         #[arg(long, conflicts_with = "isolated")]
@@ -288,12 +292,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             command:
                 PairCommand::Create {
                     url,
+                    phone,
                     isolated,
                     restore_device,
                 },
         } => {
             let token = random(32);
-            let url = url
+            let transport = if phone {
+                Some(phone::offer(&auth).await?)
+            } else {
+                None
+            };
+            let url = transport
+                .as_ref()
+                .map(|(routes, _)| routes[0].clone())
+                .or(url)
                 .or_else(|| env::var("BARKUP_URL").ok())
                 .ok_or("set BARKUP_URL or pass --url")?;
             if !valid_base_url(&url) {
@@ -320,10 +333,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             a.bootstrap.insert(digest, expires);
             auth_write(&auth, &a).await?;
-            println!(
-                "{}",
-                json!({"collie_barkup_pairing":1,"url":url,"token":token,"expires_at":format_rfc3339(expires)})
-            );
+            let mut offer = json!({"collie_barkup_pairing":1,"url":url,"token":token,"expires_at":format_rfc3339(expires)});
+            if let Some((routes, certificate)) = transport {
+                offer["routes"] = json!(routes);
+                offer["certificate"] = json!(certificate);
+            }
+            println!("{offer}");
         }
         Command::Devices {
             command: DeviceCommand::List,
@@ -393,10 +408,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let active = live_uploads(&scoped).await?;
                 expire_stages(&scoped, &active)?;
             }
-            let router = routes(app);
+            let router = routes(app.clone());
             let bind = env::var("BARKUP_BIND").unwrap_or_else(|_| "127.0.0.1:18082".into());
             let addr: SocketAddr = bind.parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
+            if let Some(port) = phone::port()? {
+                if !addr.ip().is_loopback() {
+                    return Err("phone mode requires a loopback HTTP listener".into());
+                }
+                phone::start(&app.auth, port, router.clone())?;
+            }
             eprintln!("collie-barkup: listening on {addr}");
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown_signal())
