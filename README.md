@@ -1,10 +1,14 @@
 # Collie Barkup
 
-Standalone encrypted V2 backup sidecar and wire contract (`contracts/backup/v1`) for Collie.
+Standalone encrypted V2 backup service and [backup/v1 wire contract](contracts/backup/v1) for Collie. Encrypted phone backups are **experimental**. Run Barkup standalone or as an optional sidecar under [Collie Pack](https://github.com/0cwa/collie-pack). [Collie IM](https://github.com/0cwa/collieim-android) (TrailBlazer Beta) is the phone client.
+
+CI runs Rust formatting, clippy and tests, the backup/v1 conformance suite, and local container smoke builds on amd64 and arm64. Fresh-phone restore with a saved recovery key, SQLCipher process-kill recovery, and live internet tunnel and phone runs remain pending acceptance testing.
+
+See the [specification](docs/SPEC.md), [conformance guide](docs/CONFORMANCE.md), and [per-account design](docs/PER-ACCOUNT-DESIGN.md).
 
 ## Build and run
 
-Build with `cargo build --locked --release`. The container image runs `serve` by default and also accepts CLI subcommands:
+Build with `cargo build --locked --release`. Prebuilt 0cwa GHCR images are not published yet. Build a local image with `docker build -f Containerfile -t collie-barkup .`; replace `IMAGE` below with `collie-barkup`. The image runs `serve` by default and also accepts CLI subcommands:
 
 ```sh
 docker run --rm -v barkup-data:/data IMAGE pair create --url https://backup.example
@@ -17,7 +21,7 @@ The service stages snapshot members, streams restores and supports resumable chu
 
 ## Private phone pairing
 
-Keep the HTTP service on loopback. Set `BARKUP_PHONE_PORT=18083` for both
+Keep the HTTP service on loopback (`BARKUP_BIND=127.0.0.1:18082`); the container default binds to all interfaces and must be overridden for phone mode. Set `BARKUP_PHONE_PORT=18083` for both
 `serve` and `pair create --phone` to opt in to an additional HTTPS listener.
 Leave this variable unset to disable phone access. Allow the chosen TCP port
 only on trusted networks. The service follows changes to private IPv4
@@ -37,7 +41,7 @@ for a new account or `--restore-device ID` to reconnect to that isolated store.
 
 ## Optional remote route
 
-With private phone access enabled, setting `BARKUP_TUNNEL_KEY` adds an
+For an optional remote WebSocket relay through [Collie Whistle](https://github.com/0cwa/collie-whistle), with private phone access enabled, setting `BARKUP_TUNNEL_KEY` adds an
 authenticated handoff on `127.0.0.1:18084`. Keep this port private. The
 supervisor supplies the same fresh 64-character lowercase hex key to both
 local services. The phone offer may include `tunnel`, the canonical public
@@ -52,3 +56,39 @@ ASCII hex key over its role label followed by both messages in wire order.
 Barkup sends its `barkup/v1` proof first. The forwarder verifies that proof
 and replies with its `whistle/v1` proof. Barkup accepts the phone TLS
 handshake only after checking the response.
+
+## Collie projects
+
+- [Collie IM Android](https://github.com/0cwa/collieim-android) ([collie.im](https://collie.im), [F-Droid](https://repo.collie.im/))
+- [Collie Desktop](https://github.com/0cwa/Collie-Desktop)
+- [Collie Pack](https://github.com/0cwa/collie-pack)
+- [CollieSocket](https://github.com/0cwa/colliesocket)
+- [Collie Whistle](https://github.com/0cwa/collie-whistle)
+- [Collie Howl](https://github.com/0cwa/collie-howl)
+- [Collieglot](https://github.com/0cwa/Collieglot)
+- [Collie release engineering](https://github.com/0cwa/collie-release-engineering)
+
+## Community and contributing
+
+Join the [Matrix room](https://matrix.to/#/#collieim:worldethicaldataforum.org) or ask questions in [Discussions](https://github.com/0cwa/collieim-android/discussions). Report issues and contribute pull requests on [GitHub](https://github.com/0cwa/collie-barkup/issues); report security vulnerabilities privately through [security advisories](https://github.com/0cwa/collie-barkup/security/advisories/new).
+
+Run the CI checks locally:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --bin collie-barkup
+python3 conformance/check.py
+BARKUP_BIN=target/debug/collie-barkup bash conformance/run.sh
+```
+
+Barkup is a CLI and daemon and has no UI translations or Weblate project. Help translate Collie IM Android on Hosted Weblate:
+
+[![Translation status](https://hosted.weblate.org/widget/collie-im/svg-badge.svg)](https://hosted.weblate.org/engage/collie-im/?utm_source=widget)
+
+Support Collie via [Liberapay](https://liberapay.com/Collie/) or [GitHub Sponsors](https://github.com/sponsors/0cwa).
+
+## License
+
+[AGPL-3.0-or-later](LICENSE).
