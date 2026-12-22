@@ -28,6 +28,25 @@ only on trusted networks. The service follows changes to private IPv4
 interfaces (RFC 1918 and 100.64.0.0/10, including Tailscale). These ranges
 can include other VPNs and virtual adapters. No public tunnel is needed.
 
+Add `--qr` to `pair create` to also draw the offer as a QR code on standard
+error; standard output stays the same JSON. A phone offer makes a large code:
+with one address it needs a terminal at least 97 columns wide and shows best
+with 52 rows, and eight addresses need 113 columns. In a narrower terminal it
+says so instead of drawing.
+
+In a container, phone pairing needs host networking on a Linux host, a loopback
+HTTP address and port 18083, the only port Collie on Android accepts. Run the
+pairing commands inside the serving container, so the offer stays out of the
+container logs:
+
+```sh
+docker run -d --name barkup --network host -v barkup-data:/data \
+  -e BARKUP_BIND=127.0.0.1:18082 -e BARKUP_PHONE_PORT=18083 IMAGE
+docker exec -it barkup /collie-barkup pair create --phone --qr
+docker exec barkup /collie-barkup devices list
+docker exec barkup /collie-barkup devices revoke ID
+```
+
 Show the one-time offer privately. The phone pins the exact DER certificate
 from the QR and checks the name `barkup.invalid` before sending credentials.
 The offer lists up to eight verified origins, shared address space first.

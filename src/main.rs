@@ -1,4 +1,5 @@
 mod phone;
+mod qr;
 mod tunnel;
 use axum::{
     body::Body,
@@ -197,6 +198,9 @@ enum PairCommand {
         isolated: bool,
         #[arg(long, conflicts_with = "isolated")]
         restore_device: Option<String>,
+        /// Also draw the offer as a QR code on standard error
+        #[arg(long)]
+        qr: bool,
     },
 }
 #[derive(Subcommand)]
@@ -295,6 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     phone,
                     isolated,
                     restore_device,
+                    qr,
                 },
         } => {
             let token = random(32);
@@ -339,6 +344,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 offer["certificate"] = json!(certificate);
             }
             println!("{offer}");
+            if qr {
+                eprint!(
+                    "{}",
+                    qr::printable_qr(
+                        &offer.to_string(),
+                        &qr::Terminal::stderr(),
+                        "the JSON line printed above"
+                    )
+                );
+                if !offer["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("https://"))
+                {
+                    eprintln!("Collie on Android only accepts an offer with an https:// URL.");
+                }
+            }
         }
         Command::Devices {
             command: DeviceCommand::List,
