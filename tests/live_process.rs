@@ -1129,3 +1129,35 @@ fn isolated_pairings_keep_media_and_uploads_separate_after_restart_and_revocatio
     stop(server);
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[test]
+fn pair_create_draws_a_qr_code_on_standard_error_only_when_asked() {
+    let data = tmp_data();
+    let create = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_collie-barkup"))
+            .args(["pair", "create"])
+            .args(args)
+            .env("BARKUP_DATA", &data)
+            .env("COLUMNS", "200")
+            .env("LINES", "100")
+            .env_remove("BARKUP_URL")
+            .env_remove("BARKUP_STATE_DIR")
+            .env_remove("BARKUP_TOKEN_FILE")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1);
+        let offer: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(offer["collie_barkup_pairing"], 1);
+        assert!(!offer["token"].as_str().unwrap().is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert_eq!(create(&["--url", "https://backup.example"]), "");
+    let drawn = create(&["--url", "https://backup.example", "--qr"]);
+    assert!(drawn.contains('▀') || drawn.contains('▄'));
+    assert!(!drawn.contains("only accepts"));
+    let plain = create(&["--url", "http://127.0.0.1:18082", "--qr"]);
+    assert!(plain.contains("only accepts an offer with an https:// URL"));
+    std::fs::remove_dir_all(data).unwrap();
+}
