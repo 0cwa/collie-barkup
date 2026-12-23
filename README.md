@@ -85,6 +85,7 @@ handshake only after checking the response.
 - [Collie Whistle](https://github.com/0cwa/collie-whistle)
 - [Collie Howl](https://github.com/0cwa/collie-howl)
 - [Collieglot](https://github.com/0cwa/Collieglot)
+- [SpeechDog](https://github.com/0cwa/SpeechDog)
 - [Collie release engineering](https://github.com/0cwa/collie-release-engineering)
 
 ## Community and contributing
