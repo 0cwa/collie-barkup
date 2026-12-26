@@ -4,7 +4,7 @@ Standalone encrypted V2 backup service and [backup/v1 wire contract](contracts/b
 
 CI runs Rust formatting, clippy and tests, the backup/v1 conformance suite, and local container smoke builds on amd64 and arm64. Fresh-phone restore with a saved recovery key, SQLCipher process-kill recovery, and live internet tunnel and phone runs remain pending acceptance testing.
 
-See the [install guide](INSTALL.md), [specification](docs/SPEC.md), [conformance guide](docs/CONFORMANCE.md), and [per-account design](docs/PER-ACCOUNT-DESIGN.md).
+See the [install guide](INSTALL.md), [Compose, Quadlet and reverse proxy guide](deploy/README.md), [specification](docs/SPEC.md), [conformance guide](docs/CONFORMANCE.md), and [per-account design](docs/PER-ACCOUNT-DESIGN.md).
 
 ## Build and run
 
@@ -12,7 +12,7 @@ Build with `cargo build --locked --release`. Prebuilt 0cwa GHCR images are not p
 
 ```sh
 docker run --rm -v barkup-data:/data IMAGE pair create --url https://backup.example
-docker run --rm -v barkup-data:/data --mount type=bind,src=/path/to/token,dst=/run/secrets/barkup-token,readonly -e BARKUP_TOKEN_FILE=/run/secrets/barkup-token -p 8082:8082 IMAGE serve
+docker run --rm -v barkup-data:/data --mount type=bind,src=/path/to/token,dst=/run/secrets/barkup-token,readonly -e BARKUP_TOKEN_FILE=/run/secrets/barkup-token -p 127.0.0.1:18082:8082 IMAGE serve
 ```
 
 Set `BARKUP_DATA` for archive storage and optionally `BARKUP_STATE_DIR` for private pairing and device state. Pairing creation requires `--url` or `BARKUP_URL`; there is no loopback URL fallback. `devices list` shows the device label and active/revoked state, and `devices revoke <id>` revokes a device. `healthcheck` probes `GET /health` on the configured listener and verifies HTTP `200` with `{"ready":true}`.

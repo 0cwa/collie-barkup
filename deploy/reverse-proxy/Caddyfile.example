@@ -1,0 +1,16 @@
+backup.example.com {
+	handle_errors {
+		respond "{err.status_code}" {err.status_code}
+	}
+	# Leave access logging disabled. Preserve the full path and client headers.
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:18082 {
+			header_up -X-Barkup-Check-Token-File
+			header_down -X-Barkup-Token-File-Current
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
