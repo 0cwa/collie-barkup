@@ -1,3 +1,4 @@
+mod init;
 mod phone;
 mod qr;
 mod tunnel;
@@ -10,9 +11,9 @@ use axum::{
     routing::{get, patch, post, put},
     Json, Router,
 };
-use cap_fs_ext::{
-    DirExt, FollowSymlinks, OpenOptionsExt as CapOpenOptionsExt, OpenOptionsFollowExt,
-};
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use clap::{Parser, Subcommand};
 use rand::{distr::Alphanumeric, Rng};
@@ -178,6 +179,7 @@ struct Cli {
 enum Command {
     Serve,
     Healthcheck,
+    Init(init::InitArgs),
     Pair {
         #[command(subcommand)]
         command: PairCommand,
@@ -274,6 +276,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if matches!(&cli.command, Command::Healthcheck) {
         healthcheck().await?;
+        return Ok(());
+    }
+    if let Command::Init(args) = &cli.command {
+        let summary = init::run(args).await?;
+        println!("{summary}");
         return Ok(());
     }
     let root = absolute_configured_path(&PathBuf::from(
@@ -392,6 +399,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Healthcheck => {
             unreachable!("healthcheck returned before storage initialization");
         }
+        Command::Init(_) => {
+            unreachable!("init returned before storage initialization");
+        }
         Command::Serve => {
             let max = match env::var("BARKUP_MAX_BYTES") {
                 Ok(value) => value
@@ -447,22 +457,285 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
-async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
-    let bind = env::var("BARKUP_BIND").unwrap_or_else(|_| "127.0.0.1:18082".into());
-    let mut address: SocketAddr = bind.parse()?;
-    if address.ip().is_unspecified() {
-        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+pub(crate) fn probe_addr_for_bind(mut addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        match addr {
+            SocketAddr::V4(_) => addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            SocketAddr::V6(_) => addr.set_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        }
     }
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await??;
+    addr
+}
+
+const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthFraming {
+    ContentLength(usize),
+    CloseDelimited,
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn validate_header_field_line(line: &str) -> Result<(&str, &str), &'static str> {
+    if line.is_empty() || line.starts_with([' ', '\t']) {
+        return Err("invalid HTTP header line");
+    }
+    let Some((name, raw_value)) = line.split_once(':') else {
+        return Err("missing colon in HTTP header");
+    };
+    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        return Err("invalid HTTP header name");
+    }
+    Ok((name, raw_value.trim_matches([' ', '\t'])))
+}
+
+fn parse_health_headers(raw: &[u8], check_file: bool) -> Result<HealthFraming, String> {
+    let header_text = std::str::from_utf8(raw)
+        .map_err(|_| "healthcheck response headers are not valid UTF-8".to_string())?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "healthcheck missing HTTP status line".to_string())?;
+    if status_line.contains(['\r', '\n']) {
+        return Err("healthcheck malformed HTTP status line".to_string());
+    }
+    let rest = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| "healthcheck unexpected HTTP status".to_string())?;
+    let after_code = rest
+        .strip_prefix("200")
+        .ok_or_else(|| "healthcheck unexpected HTTP status".to_string())?;
+    if !after_code.is_empty() && !after_code.starts_with(' ') {
+        return Err("healthcheck unexpected HTTP status".to_string());
+    }
+
+    let mut file_confirmed = false;
+    let mut content_length: Option<usize> = None;
+
+    for line in lines {
+        if line.contains(['\r', '\n']) {
+            return Err("healthcheck malformed HTTP header line ending".to_string());
+        }
+        let (name, value) = validate_header_field_line(line)
+            .map_err(|msg| format!("healthcheck malformed HTTP header: {msg}"))?;
+        if check_file && name.eq_ignore_ascii_case("x-barkup-token-file-current") {
+            if file_confirmed || value != "1" {
+                return Err("healthcheck invalid token file confirmation".to_string());
+            }
+            file_confirmed = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // Barkup returns a fixed-size JSON body. Never interpret transfer
+            // codings, chunk extensions or trailers in a readiness probe.
+            return Err("healthcheck response has unsupported Transfer-Encoding".to_string());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("healthcheck response contains duplicate Content-Length".to_string());
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("healthcheck response has invalid Content-Length".to_string());
+            }
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| "healthcheck response has invalid Content-Length".to_string())?;
+            content_length = Some(parsed);
+        }
+    }
+
+    // Older services ignore the request header. Require explicit confirmation.
+    if check_file && !file_confirmed {
+        return Err("healthcheck token file not confirmed".to_string());
+    }
+    Ok(match content_length {
+        Some(len) => HealthFraming::ContentLength(len),
+        None => HealthFraming::CloseDelimited,
+    })
+}
+
+fn remaining_until(deadline: std::time::Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "healthcheck timed out".to_string())
+}
+
+fn probe_health(addr: SocketAddr) -> Result<(), String> {
+    probe_health_with_token_check(addr, false)
+}
+
+fn probe_health_with_token_check(addr: SocketAddr, check_file: bool) -> Result<(), String> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, remaining_until(deadline)?)
+        .map_err(|e| format!("healthcheck connect failed: {e}"))?;
+
+    let check = if check_file {
+        "X-Barkup-Check-Token-File: 1\r\n"
+    } else {
+        ""
+    };
+    let request =
+        format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n{check}Connection: close\r\n\r\n");
+    let req_bytes = request.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        stream
+            .set_write_timeout(Some(remaining_until(deadline)?))
+            .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => return Err("healthcheck write closed early".to_string()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("healthcheck write failed: {e}")),
+        }
+    }
+    stream
+        .set_write_timeout(Some(remaining_until(deadline)?))
+        .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("healthcheck flush failed: {e}"))?;
+
+    let mut response = Vec::new();
+    let mut parsed_headers: Option<(usize, HealthFraming)> = None;
+    let mut buf = [0u8; 1024];
+
+    let decoded_body = loop {
+        if response.len() > MAX_HEALTH_RESPONSE_BYTES {
+            return Err("healthcheck response exceeds size limit".to_string());
+        }
+        if parsed_headers.is_none() {
+            if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                let framing = parse_health_headers(&response[..header_end], check_file)?;
+                let body_start = header_end + 4;
+                if let HealthFraming::ContentLength(len) = framing {
+                    if body_start.saturating_add(len) > MAX_HEALTH_RESPONSE_BYTES {
+                        return Err("healthcheck response exceeds size limit".to_string());
+                    }
+                }
+                parsed_headers = Some((body_start, framing));
+            } else if response.len() >= MAX_HEALTH_RESPONSE_BYTES {
+                return Err("healthcheck response headers exceed size limit".to_string());
+            }
+        }
+
+        if let Some((body_start, framing)) = parsed_headers {
+            let raw_body = &response[body_start..];
+            match framing {
+                HealthFraming::ContentLength(len) => {
+                    if raw_body.len() > len {
+                        return Err("healthcheck response body exceeds Content-Length".to_string());
+                    }
+                    if raw_body.len() == len {
+                        break raw_body.to_vec();
+                    }
+                }
+                HealthFraming::CloseDelimited => {}
+            }
+        }
+
+        let max_read = (MAX_HEALTH_RESPONSE_BYTES + 1)
+            .saturating_sub(response.len())
+            .min(buf.len());
+        if max_read == 0 {
+            return Err("healthcheck response exceeds size limit".to_string());
+        }
+
+        stream
+            .set_read_timeout(Some(remaining_until(deadline)?))
+            .map_err(|e| format!("healthcheck read timeout failed: {e}"))?;
+        match stream.read(&mut buf[..max_read]) {
+            Ok(0) => match parsed_headers {
+                None => return Err("healthcheck received malformed HTTP response".to_string()),
+                Some((body_start, HealthFraming::ContentLength(len))) => {
+                    let raw_body = &response[body_start..];
+                    if raw_body.len() != len {
+                        return Err(
+                            "healthcheck response truncated before Content-Length".to_string()
+                        );
+                    }
+                    break raw_body.to_vec();
+                }
+                Some((body_start, HealthFraming::CloseDelimited)) => {
+                    break response[body_start..].to_vec();
+                }
+            },
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("healthcheck read failed: {e}")),
+        }
+    };
+
+    let payload: serde_json::Value = serde_json::from_slice(&decoded_body)
+        .map_err(|e| format!("healthcheck invalid JSON body: {e}"))?;
+    if payload.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("healthcheck service reported not ready".to_string());
+    }
     Ok(())
 }
+
+async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
+    let bind = env::var("BARKUP_BIND").unwrap_or_else(|_| "127.0.0.1:18082".into());
+    let address: SocketAddr = bind.parse()?;
+    if address.port() == 0 {
+        return Err("BARKUP_BIND port must be non-zero".into());
+    }
+    let probe_addr = probe_addr_for_bind(address);
+    probe_health(probe_addr)?;
+    Ok(())
+}
+async fn health(State(app): State<App>, headers: HeaderMap) -> Response {
+    if headers
+        .get("x-barkup-check-token-file")
+        .is_some_and(|v| v == "1")
+    {
+        // Compare locally so even a listener change cannot expose a credential.
+        let current = tokio::task::spawn_blocking(move || {
+            env::var("BARKUP_TOKEN_FILE").is_ok()
+                && read_token().ok().flatten().is_some_and(|token| {
+                    app.auth.static_token.as_ref().is_some_and(|loaded| {
+                        bool::from(hash_bytes(&token).as_bytes().ct_eq(loaded.as_bytes()))
+                    })
+                })
+        })
+        .await
+        .unwrap_or(false);
+        if !current {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return (
+            [("x-barkup-token-file-current", "1")],
+            Json(json!({"ready":true})),
+        )
+            .into_response();
+    }
+    Json(json!({"ready":true})).into_response()
+}
+
 fn routes(app: App) -> Router {
     Router::new()
-        .route("/health", get(|| async { Json(json!({"ready":true})) }))
+        .route("/health", get(health))
         .route(
             "/v1/pair/redeem",
             post(redeem).layer(DefaultBodyLimit::max(1024)),
@@ -1311,6 +1584,8 @@ fn read_token() -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
         let cap_parent = open_cap_dir(parent)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
         let file = cap_parent.open_with(leaf, &options)?.into_std();
         if !file.metadata()?.is_file() {
             return Err("BARKUP_TOKEN_FILE must name a regular file".into());
@@ -2893,5 +3168,108 @@ mod tests {
                 "seed={seed} case={case}: overlong varint must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn probe_addr_maps_unspecified_ipv4_and_ipv6_to_loopback() {
+        assert_eq!(
+            probe_addr_for_bind("0.0.0.0:18082".parse().unwrap()),
+            "127.0.0.1:18082".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr_for_bind("[::]:18082".parse().unwrap()),
+            "[::1]:18082".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr_for_bind("127.0.0.1:19000".parse().unwrap()),
+            "127.0.0.1:19000".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn probe_health_requires_http_200_and_ready_true() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(response: &[u8]) -> SocketAddr {
+            let response = response.to_vec();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(&response);
+                    let _ = stream.flush();
+                }
+            });
+            addr
+        }
+
+        let ok_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(ok_addr).is_ok());
+
+        let http10_close_addr = serve_once(
+            b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(http10_close_addr).is_ok());
+
+        let chunked_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ntransfer-encoding: Chunked\r\n\r\n7\r\n{\"ready\r\n7\r\n\":true}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        );
+        assert!(probe_health(chunked_addr).is_err());
+        let malformed_extension = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne;=\r\n{\"ready\":true}\r\n0\r\n\r\n",
+        );
+        assert!(probe_health(malformed_extension).is_err());
+
+        let mut response = b"HTTP/1.0 200 OK\r\n\r\n{\"ready\":true}".to_vec();
+        response.resize(MAX_HEALTH_RESPONSE_BYTES, b' ');
+        assert!(probe_health(serve_once(&response)).is_ok());
+        response.push(b' ');
+        assert!(probe_health(serve_once(&response)).is_err());
+
+        let old_service =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"ready\":true}");
+        assert!(probe_health_with_token_check(old_service, true).is_err());
+
+        // Truncated Content-Length: 100 with only 14 body bytes MUST fail.
+        let truncated_cl_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(truncated_cl_addr).is_err());
+
+        // Both Transfer-Encoding and Content-Length MUST fail.
+        let both_framing_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 14\r\n\r\ne\r\n{\"ready\":true}\r\n0\r\n\r\n",
+        );
+        assert!(probe_health(both_framing_addr).is_err());
+
+        // Duplicate Content-Length MUST fail.
+        let dup_cl_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Length: 14\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(dup_cl_addr).is_err());
+
+        // Truncated chunked response (missing final 0\r\n\r\n) MUST fail.
+        let truncated_chunked_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\n{\"ready\":true}\r\n",
+        );
+        assert!(probe_health(truncated_chunked_addr).is_err());
+
+        let not_ready_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
+        );
+        assert!(probe_health(not_ready_addr).is_err());
+
+        let status_503_addr = serve_once(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(status_503_addr).is_err());
+
+        let garbage_addr = serve_once(b"NOT HTTP\r\n");
+        assert!(probe_health(garbage_addr).is_err());
     }
 }
