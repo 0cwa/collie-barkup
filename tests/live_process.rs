@@ -1326,6 +1326,31 @@ fn init_bootstraps_idempotently_and_generated_env_serves_healthcheck_and_auth() 
         json!({"files": {}})
     );
 
+    // Only the opt-in init probe needs to confirm the loaded file token.
+    let check_file = || {
+        request(
+            &addr,
+            "GET",
+            "/health",
+            None,
+            b"",
+            &[("X-Barkup-Check-Token-File", "1")],
+        )
+    };
+    let (status, headers, _) = check_file();
+    assert_eq!(status, 200);
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("x-barkup-token-file-current: 1"));
+    let replacement = config_dir.join("replacement");
+    std::fs::write(&replacement, "replacement-token").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&replacement, &token_path).unwrap();
+    assert_eq!(check_file().0, 503);
+    assert_eq!(request(&addr, "GET", "/health", None, b"", &[]).0, 200);
+    std::fs::write(&token_path, &token_bytes).unwrap();
+    assert_eq!(check_file().0, 200);
+
     let logs = stop(server);
     assert!(
         !logs.contains(token),

@@ -11,9 +11,9 @@ use axum::{
     routing::{get, patch, post, put},
     Json, Router,
 };
-use cap_fs_ext::{
-    DirExt, FollowSymlinks, OpenOptionsExt as CapOpenOptionsExt, OpenOptionsFollowExt,
-};
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use clap::{Parser, Subcommand};
 use rand::{distr::Alphanumeric, Rng};
@@ -471,15 +471,8 @@ const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HealthFraming {
-    Chunked,
     ContentLength(usize),
     CloseDelimited,
-}
-
-enum ChunkDecode {
-    Complete { body: Vec<u8>, consumed: usize },
-    Incomplete,
-    Invalid(&'static str),
 }
 
 fn is_http_token_byte(b: u8) -> bool {
@@ -503,24 +496,6 @@ fn is_http_token_byte(b: u8) -> bool {
         )
 }
 
-fn find_crlf(slice: &[u8]) -> Result<Option<usize>, &'static str> {
-    for (idx, &b) in slice.iter().enumerate() {
-        if b == b'\n' {
-            return Err("bare LF in HTTP framing");
-        }
-        if b == b'\r' {
-            if idx + 1 == slice.len() {
-                return Ok(None);
-            }
-            if slice[idx + 1] == b'\n' {
-                return Ok(Some(idx));
-            }
-            return Err("bare CR in HTTP framing");
-        }
-    }
-    Ok(None)
-}
-
 fn validate_header_field_line(line: &str) -> Result<(&str, &str), &'static str> {
     if line.is_empty() || line.starts_with([' ', '\t']) {
         return Err("invalid HTTP header line");
@@ -534,7 +509,7 @@ fn validate_header_field_line(line: &str) -> Result<(&str, &str), &'static str> 
     Ok((name, raw_value.trim_matches([' ', '\t'])))
 }
 
-fn parse_health_headers(raw: &[u8]) -> Result<HealthFraming, String> {
+fn parse_health_headers(raw: &[u8], check_file: bool) -> Result<HealthFraming, String> {
     let header_text = std::str::from_utf8(raw)
         .map_err(|_| "healthcheck response headers are not valid UTF-8".to_string())?;
     let mut lines = header_text.split("\r\n");
@@ -547,16 +522,15 @@ fn parse_health_headers(raw: &[u8]) -> Result<HealthFraming, String> {
     let rest = status_line
         .strip_prefix("HTTP/1.1 ")
         .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
-        .ok_or_else(|| format!("healthcheck unexpected HTTP status: {status_line}"))?;
+        .ok_or_else(|| "healthcheck unexpected HTTP status".to_string())?;
     let after_code = rest
         .strip_prefix("200")
-        .ok_or_else(|| format!("healthcheck unexpected HTTP status: {status_line}"))?;
+        .ok_or_else(|| "healthcheck unexpected HTTP status".to_string())?;
     if !after_code.is_empty() && !after_code.starts_with(' ') {
-        return Err(format!("healthcheck unexpected HTTP status: {status_line}"));
+        return Err("healthcheck unexpected HTTP status".to_string());
     }
 
-    let mut has_transfer_encoding = false;
-    let mut transfer_codings: Vec<String> = Vec::new();
+    let mut file_confirmed = false;
     let mut content_length: Option<usize> = None;
 
     for line in lines {
@@ -565,14 +539,15 @@ fn parse_health_headers(raw: &[u8]) -> Result<HealthFraming, String> {
         }
         let (name, value) = validate_header_field_line(line)
             .map_err(|msg| format!("healthcheck malformed HTTP header: {msg}"))?;
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            has_transfer_encoding = true;
-            for coding in value.split(',') {
-                let coding = coding.trim_matches([' ', '\t']);
-                if !coding.is_empty() {
-                    transfer_codings.push(coding.to_ascii_lowercase());
-                }
+        if check_file && name.eq_ignore_ascii_case("x-barkup-token-file-current") {
+            if file_confirmed || value != "1" {
+                return Err("healthcheck invalid token file confirmation".to_string());
             }
+            file_confirmed = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // Barkup returns a fixed-size JSON body. Never interpret transfer
+            // codings, chunk extensions or trailers in a readiness probe.
+            return Err("healthcheck response has unsupported Transfer-Encoding".to_string());
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err("healthcheck response contains duplicate Content-Length".to_string());
@@ -587,97 +562,14 @@ fn parse_health_headers(raw: &[u8]) -> Result<HealthFraming, String> {
         }
     }
 
-    if has_transfer_encoding && content_length.is_some() {
-        return Err(
-            "healthcheck response contains both Transfer-Encoding and Content-Length".to_string(),
-        );
+    // Older services ignore the request header. Require explicit confirmation.
+    if check_file && !file_confirmed {
+        return Err("healthcheck token file not confirmed".to_string());
     }
-    if has_transfer_encoding {
-        if transfer_codings.len() != 1 || transfer_codings[0] != "chunked" {
-            return Err("healthcheck response has unsupported Transfer-Encoding".to_string());
-        }
-        Ok(HealthFraming::Chunked)
-    } else if let Some(len) = content_length {
-        Ok(HealthFraming::ContentLength(len))
-    } else {
-        Ok(HealthFraming::CloseDelimited)
-    }
-}
-
-fn decode_chunked_body(input: &[u8]) -> ChunkDecode {
-    let mut pos = 0usize;
-    let mut body = Vec::new();
-
-    loop {
-        let crlf_rel = match find_crlf(&input[pos..]) {
-            Ok(Some(idx)) => idx,
-            Ok(None) => return ChunkDecode::Incomplete,
-            Err(msg) => return ChunkDecode::Invalid(msg),
-        };
-        let line = &input[pos..pos + crlf_rel];
-        pos += crlf_rel + 2;
-
-        let size_part = match line.iter().position(|&b| b == b';') {
-            Some(semi) => {
-                let mut end = semi;
-                while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
-                    end -= 1;
-                }
-                &line[..end]
-            }
-            None => line,
-        };
-        if size_part.is_empty()
-            || size_part.len() > 16
-            || !size_part.iter().all(|b| b.is_ascii_hexdigit())
-        {
-            return ChunkDecode::Invalid("invalid chunk size");
-        }
-        let Ok(size_str) = std::str::from_utf8(size_part) else {
-            return ChunkDecode::Invalid("invalid chunk size");
-        };
-        let Ok(chunk_size) = usize::from_str_radix(size_str, 16) else {
-            return ChunkDecode::Invalid("chunk size overflow");
-        };
-
-        if chunk_size == 0 {
-            loop {
-                let trailer_rel = match find_crlf(&input[pos..]) {
-                    Ok(Some(idx)) => idx,
-                    Ok(None) => return ChunkDecode::Incomplete,
-                    Err(msg) => return ChunkDecode::Invalid(msg),
-                };
-                let trailer = &input[pos..pos + trailer_rel];
-                pos += trailer_rel + 2;
-                if trailer.is_empty() {
-                    return ChunkDecode::Complete {
-                        body,
-                        consumed: pos,
-                    };
-                }
-                let Ok(trailer_str) = std::str::from_utf8(trailer) else {
-                    return ChunkDecode::Invalid("non-UTF-8 chunk trailer");
-                };
-                if validate_header_field_line(trailer_str).is_err() {
-                    return ChunkDecode::Invalid("malformed chunk trailer");
-                }
-            }
-        }
-
-        if chunk_size > MAX_HEALTH_RESPONSE_BYTES
-            || body.len().saturating_add(chunk_size) > MAX_HEALTH_RESPONSE_BYTES
-        {
-            return ChunkDecode::Invalid("chunked body exceeds size limit");
-        }
-        if input.len() - pos < chunk_size + 2 {
-            return ChunkDecode::Incomplete;
-        }
-        if &input[pos + chunk_size..pos + chunk_size + 2] != b"\r\n" {
-            return ChunkDecode::Invalid("missing CRLF after chunk data");
-        }
-        body.extend_from_slice(&input[pos..pos + chunk_size]);
-        pos += chunk_size + 2;
-    }
+    Ok(match content_length {
+        Some(len) => HealthFraming::ContentLength(len),
+        None => HealthFraming::CloseDelimited,
+    })
 }
 
 fn remaining_until(deadline: std::time::Instant) -> Result<Duration, String> {
@@ -687,14 +579,24 @@ fn remaining_until(deadline: std::time::Instant) -> Result<Duration, String> {
         .ok_or_else(|| "healthcheck timed out".to_string())
 }
 
-pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
+fn probe_health(addr: SocketAddr) -> Result<(), String> {
+    probe_health_with_token_check(addr, false)
+}
+
+fn probe_health_with_token_check(addr: SocketAddr, check_file: bool) -> Result<(), String> {
     use std::io::{ErrorKind, Read, Write};
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut stream = std::net::TcpStream::connect_timeout(&addr, remaining_until(deadline)?)
         .map_err(|e| format!("healthcheck connect failed: {e}"))?;
 
-    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let check = if check_file {
+        "X-Barkup-Check-Token-File: 1\r\n"
+    } else {
+        ""
+    };
+    let request =
+        format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n{check}Connection: close\r\n\r\n");
     let req_bytes = request.as_bytes();
     let mut written = 0usize;
     while written < req_bytes.len() {
@@ -720,9 +622,12 @@ pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
     let mut buf = [0u8; 1024];
 
     let decoded_body = loop {
+        if response.len() > MAX_HEALTH_RESPONSE_BYTES {
+            return Err("healthcheck response exceeds size limit".to_string());
+        }
         if parsed_headers.is_none() {
             if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
-                let framing = parse_health_headers(&response[..header_end])?;
+                let framing = parse_health_headers(&response[..header_end], check_file)?;
                 let body_start = header_end + 4;
                 if let HealthFraming::ContentLength(len) = framing {
                     if body_start.saturating_add(len) > MAX_HEALTH_RESPONSE_BYTES {
@@ -746,28 +651,7 @@ pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
                         break raw_body.to_vec();
                     }
                 }
-                HealthFraming::Chunked => match decode_chunked_body(raw_body) {
-                    ChunkDecode::Complete { body, consumed } => {
-                        if consumed != raw_body.len() {
-                            return Err("healthcheck unexpected trailing bytes after chunked body"
-                                .to_string());
-                        }
-                        break body;
-                    }
-                    ChunkDecode::Invalid(msg) => {
-                        return Err(format!("healthcheck invalid chunked body: {msg}"));
-                    }
-                    ChunkDecode::Incomplete => {
-                        if response.len() >= MAX_HEALTH_RESPONSE_BYTES {
-                            return Err("healthcheck response exceeds size limit".to_string());
-                        }
-                    }
-                },
-                HealthFraming::CloseDelimited => {
-                    if response.len() > MAX_HEALTH_RESPONSE_BYTES {
-                        return Err("healthcheck response exceeds size limit".to_string());
-                    }
-                }
+                HealthFraming::CloseDelimited => {}
             }
         }
 
@@ -793,13 +677,7 @@ pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
                     }
                     break raw_body.to_vec();
                 }
-                Some((_, HealthFraming::Chunked)) => {
-                    return Err("healthcheck truncated chunked response".to_string());
-                }
                 Some((body_start, HealthFraming::CloseDelimited)) => {
-                    if response.len() > MAX_HEALTH_RESPONSE_BYTES {
-                        return Err("healthcheck response exceeds size limit".to_string());
-                    }
                     break response[body_start..].to_vec();
                 }
             },
@@ -827,9 +705,37 @@ async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
     probe_health(probe_addr)?;
     Ok(())
 }
+async fn health(State(app): State<App>, headers: HeaderMap) -> Response {
+    if headers
+        .get("x-barkup-check-token-file")
+        .is_some_and(|v| v == "1")
+    {
+        // Compare locally so even a listener change cannot expose a credential.
+        let current = tokio::task::spawn_blocking(move || {
+            env::var("BARKUP_TOKEN_FILE").is_ok()
+                && read_token().ok().flatten().is_some_and(|token| {
+                    app.auth.static_token.as_ref().is_some_and(|loaded| {
+                        bool::from(hash_bytes(&token).as_bytes().ct_eq(loaded.as_bytes()))
+                    })
+                })
+        })
+        .await
+        .unwrap_or(false);
+        if !current {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return (
+            [("x-barkup-token-file-current", "1")],
+            Json(json!({"ready":true})),
+        )
+            .into_response();
+    }
+    Json(json!({"ready":true})).into_response()
+}
+
 fn routes(app: App) -> Router {
     Router::new()
-        .route("/health", get(|| async { Json(json!({"ready":true})) }))
+        .route("/health", get(health))
         .route(
             "/v1/pair/redeem",
             post(redeem).layer(DefaultBodyLimit::max(1024)),
@@ -1678,6 +1584,8 @@ fn read_token() -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
         let cap_parent = open_cap_dir(parent)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
         let file = cap_parent.open_with(leaf, &options)?.into_std();
         if !file.metadata()?.is_file() {
             return Err("BARKUP_TOKEN_FILE must name a regular file".into());
@@ -3283,14 +3191,15 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        fn serve_once(response: &'static [u8]) -> SocketAddr {
+        fn serve_once(response: &[u8]) -> SocketAddr {
+            let response = response.to_vec();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             std::thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut req = [0u8; 512];
                     let _ = stream.read(&mut req);
-                    let _ = stream.write_all(response);
+                    let _ = stream.write_all(&response);
                     let _ = stream.flush();
                 }
             });
@@ -3310,7 +3219,21 @@ mod tests {
         let chunked_addr = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ntransfer-encoding: Chunked\r\n\r\n7\r\n{\"ready\r\n7\r\n\":true}\r\n0\r\nX-Trailer: ok\r\n\r\n",
         );
-        assert!(probe_health(chunked_addr).is_ok());
+        assert!(probe_health(chunked_addr).is_err());
+        let malformed_extension = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne;=\r\n{\"ready\":true}\r\n0\r\n\r\n",
+        );
+        assert!(probe_health(malformed_extension).is_err());
+
+        let mut response = b"HTTP/1.0 200 OK\r\n\r\n{\"ready\":true}".to_vec();
+        response.resize(MAX_HEALTH_RESPONSE_BYTES, b' ');
+        assert!(probe_health(serve_once(&response)).is_ok());
+        response.push(b' ');
+        assert!(probe_health(serve_once(&response)).is_err());
+
+        let old_service =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"ready\":true}");
+        assert!(probe_health_with_token_check(old_service, true).is_err());
 
         // Truncated Content-Length: 100 with only 14 body bytes MUST fail.
         let truncated_cl_addr = serve_once(

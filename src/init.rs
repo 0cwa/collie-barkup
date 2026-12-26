@@ -2,16 +2,21 @@
 //! bearer token, data/state directories, and optional systemd user service.
 
 use clap::Args;
-use serde_json::{json, Value};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     env, fs,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
 };
 
 const DEFAULT_BIND: &str = "127.0.0.1:18082";
+#[cfg(unix)]
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+#[cfg(unix)]
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Args, Debug, Clone)]
@@ -41,12 +46,14 @@ pub struct InitArgs {
     pub enable: bool,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItemOutcome {
     Created,
     Kept,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ParsedEnv {
     data: Option<String>,
@@ -677,6 +684,7 @@ fn generate_token_bytes() -> Vec<u8> {
 /// Simple ASCII values without whitespace or shell/systemd metacharacters are written
 /// unquoted so they also work with container `--env-file` loaders; all other valid
 /// values are double-quoted with `\` and `"` escaped per `systemd.exec(5)`.
+#[cfg(unix)]
 fn format_env_value(value: &str) -> Result<String, String> {
     if value.is_empty() || value.chars().any(|c| c.is_control()) {
         return Err(
@@ -704,6 +712,7 @@ fn format_env_value(value: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[cfg(unix)]
 fn render_env_file(
     data_dir: &Path,
     distinct_state_dir: Option<&Path>,
@@ -739,6 +748,7 @@ fn render_env_file(
 }
 
 /// Parse a systemd-compatible `EnvironmentFile` into a key-value map.
+#[cfg(unix)]
 fn parse_env_file(content: &str) -> Result<ParsedEnv, String> {
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = content.lines().collect();
@@ -779,11 +789,13 @@ fn parse_env_file(content: &str) -> Result<ParsedEnv, String> {
     })
 }
 
+#[cfg(unix)]
 fn ends_with_unescaped_backslash(s: &str) -> bool {
     let trailing = s.bytes().rev().take_while(|&b| b == b'\\').count();
     trailing % 2 == 1
 }
 
+#[cfg(unix)]
 fn parse_env_value(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_matches([' ', '\t', '\r']);
     if let Some(rest) = trimmed.strip_prefix('"') {
@@ -997,9 +1009,7 @@ fn expand_symlink_target(
         match comp {
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
-                if !rebuilt.pop() {
-                    return Err("unsafe_file: symlink target escapes filesystem root".to_string());
-                }
+                return Err("unsafe_file: symlink target must not contain '..'".to_string());
             }
             Component::Normal(name) => rebuilt.push(name),
             Component::Prefix(_) => {
@@ -1824,7 +1834,10 @@ async fn enable_and_verify_systemd_user(expected: &ExpectedServiceConfig) -> Res
         20,
         std::time::Duration::from_millis(250),
         active_service_listener,
-        crate::probe_health,
+        {
+            let check_file = expected.token_file.is_some();
+            move |addr| crate::probe_health_with_token_check(addr, check_file)
+        },
     )
     .await
 }
@@ -1858,9 +1871,9 @@ where
     let was_active = systemctl_is_active(UNIT)?;
     let was_enabled = systemctl_is_enabled(UNIT)?;
 
-    let mut started_by_us = false;
+    // A concurrent start can join the same job. Even success gives us no
+    // exclusive ownership, so never stop the unit on a later failure.
     if !was_active {
-        started_by_us = true;
         let start = Command::new("systemctl")
             .args(["--user", "start", UNIT])
             .status()
@@ -1868,9 +1881,6 @@ where
                 format!("systemd_unavailable: failed to run systemctl --user start {UNIT}")
             })?;
         if !start.success() {
-            let _ = Command::new("systemctl")
-                .args(["--user", "stop", UNIT])
-                .status();
             return Err(format!(
                 "systemd_unavailable: systemctl --user start {UNIT} failed"
             ));
@@ -1895,11 +1905,6 @@ where
     }
 
     if !ready {
-        if started_by_us {
-            let _ = Command::new("systemctl")
-                .args(["--user", "stop", UNIT])
-                .status();
-        }
         return Err(
             "service_not_ready: collie-barkup.service did not pass live health verification"
                 .to_string(),
@@ -1911,19 +1916,9 @@ where
             .args(["--user", "enable", UNIT])
             .status()
             .map_err(|_| {
-                if started_by_us {
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "stop", UNIT])
-                        .status();
-                }
                 format!("systemd_unavailable: failed to run systemctl --user enable {UNIT}")
             })?;
         if !enable.success() {
-            if started_by_us {
-                let _ = Command::new("systemctl")
-                    .args(["--user", "stop", UNIT])
-                    .status();
-            }
             return Err(format!(
                 "systemd_unavailable: systemctl --user enable {UNIT} failed"
             ));
@@ -1985,7 +1980,7 @@ fn active_user_service_pid() -> Option<u32> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn normalize_absolute_no_parent(raw: &str) -> Option<PathBuf> {
     let path = Path::new(raw);
     if !path.is_absolute() || validate_path_chars(path).is_err() {
@@ -2005,7 +2000,7 @@ fn normalize_absolute_no_parent(raw: &str) -> Option<PathBuf> {
     Some(normalized)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn verify_proc_environ_bytes(bytes: &[u8], expected: &ExpectedServiceConfig) -> bool {
     let mut proc_data: Option<&str> = None;
     let mut proc_state_dir: Option<&str> = None;
@@ -2090,7 +2085,7 @@ fn verify_process_environ(_pid: u32, _expected: &ExpectedServiceConfig) -> bool 
     true
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn proc_net_local_address(addr: SocketAddr) -> (&'static str, String) {
     let port = addr.port();
     match addr {
@@ -2495,6 +2490,16 @@ mod tests {
     }
 
     #[test]
+    fn symlink_targets_must_not_skip_unchecked_components() {
+        let expand = |target: &str| {
+            expand_symlink_target(Path::new("/var"), Path::new(target), &Default::default())
+        };
+        assert_eq!(expand("home").unwrap(), Path::new("/var/home"));
+        assert!(expand("link/../home").is_err());
+        assert!(expand("/var/link/../home").is_err());
+    }
+
+    #[test]
     fn proc_net_local_address_formats_ipv4_and_ipv6() {
         let (f4, s4) = proc_net_local_address("127.0.0.1:18082".parse().unwrap());
         assert_eq!(f4, "/proc/net/tcp");
@@ -2716,7 +2721,7 @@ mod tests {
     }
 
     #[test]
-    fn enable_starts_verifies_readiness_before_enabling_and_rolls_back_only_own_start() {
+    fn enable_starts_verifies_readiness_before_enabling_and_never_stops_a_shared_unit() {
         let _guard = ENV_LOCK.lock().unwrap();
         let root = unique_temp_dir("systemd-order");
         let bin_dir = root.join("bin");
@@ -2764,7 +2769,7 @@ mod tests {
             inline_token: None,
         };
 
-        // Case 1: Inactive + disabled, readiness fails -> starts, stops on failure, never enables.
+        // Case 1: Failed is-active can mean activating. A successful start may join another job.
         let _ = fs::remove_file(&log_file);
         let _ = fs::remove_file(&active_flag);
         let _ = fs::remove_file(&enabled_flag);
@@ -2788,7 +2793,6 @@ mod tests {
                 "--user is-active --quiet collie-barkup.service",
                 "--user is-enabled collie-barkup.service",
                 "--user start collie-barkup.service",
-                "--user stop collie-barkup.service",
             ]
         );
 

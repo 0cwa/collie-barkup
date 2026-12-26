@@ -66,7 +66,9 @@ $ systemctl --user status collie-barkup.service
 $ collie-barkup healthcheck
 ```
 
-If you used a custom `--bind`, pass the matching `BARKUP_BIND` when running `collie-barkup healthcheck`.
+For file-based tokens, `--enable` also asks the running service to compare the token file with the token loaded at startup. The probe sends no credentials. After changing the token or upgrading an older service, restart the unit before retrying. If setup fails, `init` never stops the unit because another process may have started it concurrently. Check the unit status before stopping it manually.
+
+If you used a custom `--bind`, pass the matching `BARKUP_BIND` when running `collie-barkup healthcheck`. The probe accepts up to 4096 bytes including headers and requires a fixed-length or close-delimited response.
 
 ## Install systemd service (system-wide)
 
