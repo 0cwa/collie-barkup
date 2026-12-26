@@ -4,7 +4,7 @@ Standalone encrypted V2 backup service and [backup/v1 wire contract](contracts/b
 
 CI runs Rust formatting, clippy and tests, the backup/v1 conformance suite, and local container smoke builds on amd64 and arm64. Fresh-phone restore with a saved recovery key, SQLCipher process-kill recovery, and live internet tunnel and phone runs remain pending acceptance testing.
 
-See the [specification](docs/SPEC.md), [conformance guide](docs/CONFORMANCE.md), and [per-account design](docs/PER-ACCOUNT-DESIGN.md).
+See the [install guide](INSTALL.md), [specification](docs/SPEC.md), [conformance guide](docs/CONFORMANCE.md), and [per-account design](docs/PER-ACCOUNT-DESIGN.md).
 
 ## Build and run
 
