@@ -1,3 +1,4 @@
+mod init;
 mod phone;
 mod qr;
 mod tunnel;
@@ -178,6 +179,7 @@ struct Cli {
 enum Command {
     Serve,
     Healthcheck,
+    Init(init::InitArgs),
     Pair {
         #[command(subcommand)]
         command: PairCommand,
@@ -274,6 +276,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if matches!(&cli.command, Command::Healthcheck) {
         healthcheck().await?;
+        return Ok(());
+    }
+    if let Command::Init(args) = &cli.command {
+        let summary = init::run(args).await?;
+        println!("{summary}");
         return Ok(());
     }
     let root = absolute_configured_path(&PathBuf::from(
@@ -392,6 +399,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Healthcheck => {
             unreachable!("healthcheck returned before storage initialization");
         }
+        Command::Init(_) => {
+            unreachable!("init returned before storage initialization");
+        }
         Command::Serve => {
             let max = match env::var("BARKUP_MAX_BYTES") {
                 Ok(value) => value
@@ -447,17 +457,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+pub(crate) fn probe_addr_for_bind(mut addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        match addr {
+            SocketAddr::V4(_) => addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            SocketAddr::V6(_) => addr.set_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        }
+    }
+    addr
+}
+
+pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let timeout = Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("healthcheck connect failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("healthcheck read timeout failed: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
+
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("healthcheck write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("healthcheck flush failed: {e}"))?;
+
+    let mut response = Vec::new();
+    stream
+        .take(4096)
+        .read_to_end(&mut response)
+        .map_err(|e| format!("healthcheck read failed: {e}"))?;
+
+    let header_end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "healthcheck received malformed HTTP response".to_string())?;
+    let header_text = std::str::from_utf8(&response[..header_end])
+        .map_err(|_| "healthcheck response headers are not valid UTF-8".to_string())?;
+    let status_line = header_text
+        .lines()
+        .next()
+        .ok_or_else(|| "healthcheck missing HTTP status line".to_string())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let status_code = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") || status_code != "200" {
+        return Err(format!("healthcheck unexpected HTTP status: {status_line}"));
+    }
+
+    let body = &response[header_end + 4..];
+    let payload: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("healthcheck invalid JSON body: {e}"))?;
+    if payload.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("healthcheck service reported not ready".to_string());
+    }
+    Ok(())
+}
+
 async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
     let bind = env::var("BARKUP_BIND").unwrap_or_else(|_| "127.0.0.1:18082".into());
-    let mut address: SocketAddr = bind.parse()?;
-    if address.ip().is_unspecified() {
-        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let address: SocketAddr = bind.parse()?;
+    if address.port() == 0 {
+        return Err("BARKUP_BIND port must be non-zero".into());
     }
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await??;
+    let probe_addr = probe_addr_for_bind(address);
+    probe_health(probe_addr)?;
     Ok(())
 }
 fn routes(app: App) -> Router {
@@ -2893,5 +2963,59 @@ mod tests {
                 "seed={seed} case={case}: overlong varint must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn probe_addr_maps_unspecified_ipv4_and_ipv6_to_loopback() {
+        assert_eq!(
+            probe_addr_for_bind("0.0.0.0:18082".parse().unwrap()),
+            "127.0.0.1:18082".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr_for_bind("[::]:18082".parse().unwrap()),
+            "[::1]:18082".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr_for_bind("127.0.0.1:19000".parse().unwrap()),
+            "127.0.0.1:19000".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn probe_health_requires_http_200_and_ready_true() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(response: &'static [u8]) -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(response);
+                    let _ = stream.flush();
+                }
+            });
+            addr
+        }
+
+        let ok_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(ok_addr).is_ok());
+
+        let not_ready_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
+        );
+        assert!(probe_health(not_ready_addr).is_err());
+
+        let status_503_addr = serve_once(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(status_503_addr).is_err());
+
+        let garbage_addr = serve_once(b"NOT HTTP\r\n");
+        assert!(probe_health(garbage_addr).is_err());
     }
 }

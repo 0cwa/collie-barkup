@@ -1161,3 +1161,198 @@ fn pair_create_draws_a_qr_code_on_standard_error_only_when_asked() {
     assert!(plain.contains("only accepts an offer with an https:// URL"));
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn init_bootstraps_idempotently_and_generated_env_serves_healthcheck_and_auth() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tmp_data();
+    std::fs::create_dir_all(&root).unwrap();
+    let config_dir = root.join("config");
+    let data_dir = root.join("data");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+
+    let run_init = || {
+        Command::new(env!("CARGO_BIN_EXE_collie-barkup"))
+            .args([
+                "init",
+                "--config-dir",
+                config_dir.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &addr,
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let first = run_init();
+    assert!(
+        first.status.success(),
+        "first init failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8(first.stdout).unwrap();
+    let first_stderr = String::from_utf8(first.stderr).unwrap();
+    let first_json: Value = serde_json::from_str(&first_stdout).unwrap();
+    assert_eq!(
+        first_json["created"],
+        json!(["config_dir", "data_dir", "token_file", "env_file"])
+    );
+    assert_eq!(first_json["kept"], json!([]));
+    assert_eq!(
+        first_json["config_dir"],
+        json!(config_dir.to_str().unwrap())
+    );
+    assert_eq!(first_json["data_dir"], json!(data_dir.to_str().unwrap()));
+    assert_eq!(first_json["state_dir"], json!(data_dir.to_str().unwrap()));
+    assert_eq!(
+        first_json["token_file"],
+        json!(config_dir.join("token").to_str().unwrap())
+    );
+    assert_eq!(
+        first_json["env_file"],
+        json!(config_dir.join("env").to_str().unwrap())
+    );
+    assert_eq!(first_json["systemd_unit"], Value::Null);
+    assert_eq!(first_json["enabled"], json!(false));
+    assert_eq!(first_json["ready"], json!(false));
+
+    assert_eq!(
+        std::fs::metadata(&config_dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let token_path = config_dir.join("token");
+    let env_path = config_dir.join("env");
+    assert_eq!(
+        std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+
+    let token_bytes = std::fs::read(&token_path).unwrap();
+    let token_raw = String::from_utf8(token_bytes.clone()).unwrap();
+    assert!(token_raw.ends_with('\n'));
+    let token = token_raw.trim();
+    assert_eq!(token.len(), 64);
+    assert!(token
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert!(
+        !first_stdout.contains(token) && !first_stderr.contains(token),
+        "init leaked generated token to stdout or stderr"
+    );
+
+    let env_bytes = std::fs::read(&env_path).unwrap();
+
+    // Second run must be strictly idempotent and preserve exact token/env bytes.
+    let second = run_init();
+    assert!(
+        second.status.success(),
+        "second init failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_stdout = String::from_utf8(second.stdout).unwrap();
+    let second_stderr = String::from_utf8(second.stderr).unwrap();
+    let second_json: Value = serde_json::from_str(&second_stdout).unwrap();
+    assert_eq!(second_json["created"], json!([]));
+    assert!(second_json["kept"].as_array().unwrap().len() == 4);
+    assert_eq!(std::fs::read(&token_path).unwrap(), token_bytes);
+    assert_eq!(std::fs::read(&env_path).unwrap(), env_bytes);
+    assert!(
+        !second_stdout.contains(token) && !second_stderr.contains(token),
+        "second init leaked token to stdout or stderr"
+    );
+
+    // Launch `collie-barkup serve` using the generated env file variables.
+    let env_text = String::from_utf8(env_bytes).unwrap();
+    let mut serve_cmd = Command::new(env!("CARGO_BIN_EXE_collie-barkup"));
+    serve_cmd
+        .arg("serve")
+        .env_remove("BARKUP_DATA")
+        .env_remove("BARKUP_STATE_DIR")
+        .env_remove("BARKUP_BIND")
+        .env_remove("BARKUP_TOKEN")
+        .env_remove("BARKUP_TOKEN_FILE")
+        .env_remove("BARKUP_MAX_BYTES")
+        .env_remove("BARKUP_RETENTION")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for line in env_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (k, v) = trimmed.split_once('=').unwrap();
+        serve_cmd.env(k, v.trim_matches('"'));
+    }
+    let mut server = serve_cmd.spawn().unwrap();
+    wait_ready(&mut server, &addr);
+
+    // `collie-barkup healthcheck` must succeed against the running server's /health endpoint.
+    let hc = Command::new(env!("CARGO_BIN_EXE_collie-barkup"))
+        .arg("healthcheck")
+        .env("BARKUP_BIND", &addr)
+        .output()
+        .unwrap();
+    assert!(
+        hc.status.success(),
+        "healthcheck failed: {}",
+        String::from_utf8_lossy(&hc.stderr)
+    );
+
+    // `collie-barkup healthcheck` must fail when a TCP listener does not return HTTP 200 {"ready":true}.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap().to_string();
+    let bad_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = bad_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
+            );
+        }
+    });
+    let bad_hc = Command::new(env!("CARGO_BIN_EXE_collie-barkup"))
+        .arg("healthcheck")
+        .env("BARKUP_BIND", &bad_addr)
+        .output()
+        .unwrap();
+    bad_thread.join().unwrap();
+    assert!(
+        !bad_hc.status.success(),
+        "healthcheck unexpectedly passed against non-ready HTTP 503 listener"
+    );
+
+    // `/v1/files` must authenticate with the generated token and reject missing/wrong tokens.
+    assert_eq!(request(&addr, "GET", "/v1/files", None, b"", &[]).0, 401);
+    assert_eq!(
+        request(&addr, "GET", "/v1/files", Some("wrong-token"), b"", &[]).0,
+        403
+    );
+    let (status, _, body) = request(&addr, "GET", "/v1/files", Some(token), b"", &[]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"files": {}})
+    );
+
+    let logs = stop(server);
+    assert!(
+        !logs.contains(token),
+        "server logs exposed generated init token"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

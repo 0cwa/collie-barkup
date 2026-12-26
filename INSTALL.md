@@ -43,6 +43,29 @@ $ cargo build --release --locked
 # install -m 0755 target/release/collie-barkup /usr/local/bin/collie-barkup
 ```
 
+## Quick start (single-user / systemd user service)
+
+For a single-user installation managed by your own systemd user session, run `collie-barkup init` after installing the binary:
+
+```console
+$ collie-barkup init --systemd-user --enable
+```
+
+`init` is idempotent and fail-closed: it never overwrites an existing token, environment file, or unit file, and rejects symlinks or unsafe directory/file permissions. On a fresh host it creates:
+
+- Config directory (`$XDG_CONFIG_HOME/collie-barkup` or `~/.config/collie-barkup`, mode `0700`)
+- Data directory (`$XDG_DATA_HOME/collie-barkup` or `~/.local/share/collie-barkup`, mode `0700`)
+- Static bearer token (`<config-dir>/token`, mode `0600`; 64 lowercase hex characters, never printed to stdout or stderr)
+- Environment file (`<config-dir>/env`, mode `0600`) containing `BARKUP_DATA`, `BARKUP_BIND` (default `127.0.0.1:18082`), `BARKUP_TOKEN_FILE`, and `BARKUP_STATE_DIR` (when `--state-dir` is set separately)
+- Systemd user unit (`$XDG_CONFIG_HOME/systemd/user/collie-barkup.service` or `~/.config/systemd/user/collie-barkup.service`, mode `0644`) with `UMask=0077`, `NoNewPrivileges=yes`, `MemoryMax=512M`, and `TasksMax=64`
+
+With `--enable`, `init` runs `systemctl --user daemon-reload`, enables and starts `collie-barkup.service`, verifies the running service owns the configured listening socket, and probes `GET /health` for HTTP `200` with `{"ready":true}`. Pass `--config-dir`, `--data-dir`, `--state-dir`, or `--bind` to customize paths or the listen address, and inspect the service at any time with:
+
+```console
+$ systemctl --user status collie-barkup.service
+$ collie-barkup healthcheck
+```
+
 ## Install systemd service (system-wide)
 
 Install [collie-barkup.service](collie-barkup.service) from either the extracted release directory (`collie-barkup-${VERSION}-linux-${ARCH}/`) or the repository checkout, then reload systemd:
