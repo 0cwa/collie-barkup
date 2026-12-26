@@ -1,6 +1,13 @@
 # Deploy Collie Barkup on Linux
 
-Choose Docker Compose or rootless Podman Quadlet. Run the commands from the repository root as the account managing Barkup. Prebuilt 0cwa GHCR images are not published yet. Both examples require an explicit local image and disable pulls at startup.
+Choose Docker Compose or rootless Podman Quadlet. Run the commands from the repository root as the account managing Barkup. Both examples disable pulls at startup.
+
+To use [Barkup v0.1.0](https://github.com/0cwa/collie-barkup/releases/tag/v0.1.0) on `linux/amd64` or `linux/arm64`, replace the `export IMAGE` and build lines in your chosen example with the following commands. Continue with token setup on first install.
+
+```sh
+export IMAGE=ghcr.io/0cwa/collie-barkup:v0.1.0
+docker pull "$IMAGE"  # For Quadlet, use podman pull "$IMAGE" instead.
+```
 
 Both run as 65532:65532 with a read-only root filesystem, no capabilities and no privilege escalation. The image listens on port 8082 inside the container. Only `127.0.0.1:18082` is published on the host. Keep other containers off Barkup's network and use a trusted host. Local processes can reach the HTTP listener. For direct private phone mode see the [separate networking instructions](../README.md#private-phone-pairing).
 
@@ -10,7 +17,7 @@ Use a local rootful Docker Engine with default UID mapping and the Docker Compos
 
 Use a supported Compose plugin **2.39.1 or newer**. Compose 2.39.1 uses the [Docker 28.3.2 SDK](https://github.com/docker/compose/blob/v2.39.1/go.mod#L20), which can negotiate an [API version supported by Engine 28 and 29](https://docs.docker.com/reference/api/engine/#api-version-matrix). The example uses a [project name](https://github.com/compose-spec/compose-go/blob/v2.8.1/schema/compose-spec.json#L15), [`ro,Z` bind options](https://github.com/docker/compose/blob/v2.39.1/pkg/compose/create.go#L862-L879) and [`up --wait`](https://github.com/docker/compose/blob/v2.39.1/cmd/compose/up.go#L172). For rootless operation use Quadlet below.
 
-Build locally and provision the static bearer token **once**. The private parent directory belongs to you. Only the dedicated file is relabeled for SELinux and mounted read-only. File bind mounts retain host ownership, so a mode 0400 file owned by your login would be unreadable by Barkup.
+Build locally or pull the release image above, then provision the static bearer token **once**. The private parent directory belongs to you. Only the dedicated file is relabeled for SELinux and mounted read-only. File bind mounts retain host ownership, so a mode 0400 file owned by your login would be unreadable by Barkup.
 
 ```sh
 export IMAGE=collie-barkup:local
