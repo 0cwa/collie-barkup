@@ -1,5 +1,6 @@
 name: CI
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -8,12 +9,15 @@ permissions:
   contents: read
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.90.0
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          components: rustfmt, clippy
+          persist-credentials: false
+      - run: python3 tools/image/check-pins.py
+      - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run tests with zero-test guard
@@ -32,32 +36,44 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            platform: linux/amd64
+            arch: amd64
           - runner: ubuntu-24.04-arm
-            platform: linux/arm64
+            arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          context: .
-          file: Containerfile
-          tags: collie-barkup-ci:${{ github.sha }}
-          platforms: ${{ matrix.platform }}
-          outputs: type=docker,dest=/tmp/barkup.tar
-      - run: |
-          set -eu
-          docker load -i /tmp/barkup.tar
-          docker volume create barkup-data
-          trap 'docker rm -f barkup >/dev/null 2>&1 || true; docker volume rm barkup-data >/dev/null 2>&1 || true' EXIT
-          docker run -d --name barkup -e BARKUP_TOKEN=ci-token -p 18082:8082 -v barkup-data:/data collie-barkup-ci:${{ github.sha }}
-          ready=0
-          for n in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18082/health | grep -q '"ready":true'; then ready=1; break; fi
-            sleep 1
+          persist-credentials: false
+      - run: python3 tools/image/check-pins.py
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+      - name: Build, smoke test and package the native image
+        run: |
+          set -euo pipefail
+          tag=$(python3 tools/release/check-tag.py)
+          image="collie-barkup:$ARCH"
+          docker buildx build --platform "linux/$ARCH" --file Containerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --provenance=false --output "type=docker,dest=image-$ARCH.tar" -t "$image" .
+          docker load -i "image-$ARCH.tar"
+          tools/image/smoke.sh "$image" "$RUNNER_TEMP/collie-barkup"
+          for out in assets repeat; do
+            tools/release/package-binary.sh "$ARCH" "$tag" "$RUNNER_TEMP/collie-barkup" "$out"
           done
-          test "$ready" = 1
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/v1/files)" = 401
-          curl -fsS http://127.0.0.1:18082/v1/files -H 'Authorization: Bearer ci-token' | grep -q '"files":{}'
-          if docker logs barkup 2>&1 | grep -q 'ci-token'; then exit 1; fi
+          cmp assets/*.tar.gz repeat/*.tar.gz
+          (cd assets && sha256sum -c *.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.ref_type == 'tag'
+        with:
+          name: native-${{ matrix.arch }}
+          path: |
+            assets/
+            image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 30
