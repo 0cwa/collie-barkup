@@ -6,7 +6,9 @@ Both run as 65532:65532 with a read-only root filesystem, no capabilities and no
 
 ## Docker Compose
 
-Use a local rootful Docker Engine with default UID mapping and the Docker Compose plugin. Require [Engine 28.0.0 or newer for loopback isolation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports), or [28.3.3 or newer with firewalld](https://docs.docker.com/engine/release-notes/28/#2833) to keep that isolation after a firewall reload. Use a supported Compose plugin **2.3.0 or newer** for the [project name](https://github.com/compose-spec/compose-go/blob/v1.1.0/schema/compose-spec.json), [`ro,Z` bind options](https://github.com/docker/compose/blob/v2.3.0/pkg/compose/create.go) and [`up --wait`](https://github.com/docker/compose/blob/v2.3.0/cmd/compose/up.go). For rootless operation use Quadlet below.
+Use a local rootful Docker Engine with default UID mapping and the Docker Compose plugin. Require [Engine 28.0.0 or newer for loopback isolation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports), or [28.3.3 or newer with firewalld](https://docs.docker.com/engine/release-notes/28/#2833) to keep that isolation after a firewall reload.
+
+Use a supported Compose plugin **2.39.1 or newer**. Compose 2.39.1 uses the [Docker 28.3.2 SDK](https://github.com/docker/compose/blob/v2.39.1/go.mod#L20), which can negotiate an [API version supported by Engine 28 and 29](https://docs.docker.com/reference/api/engine/#api-version-matrix). The example uses a [project name](https://github.com/compose-spec/compose-go/blob/v2.8.1/schema/compose-spec.json#L15), [`ro,Z` bind options](https://github.com/docker/compose/blob/v2.39.1/pkg/compose/create.go#L862-L879) and [`up --wait`](https://github.com/docker/compose/blob/v2.39.1/cmd/compose/up.go#L172). For rootless operation use Quadlet below.
 
 Build locally and provision the static bearer token **once**. The private parent directory belongs to you. Only the dedicated file is relabeled for SELinux and mounted read-only. File bind mounts retain host ownership, so a mode 0400 file owned by your login would be unreadable by Barkup.
 
