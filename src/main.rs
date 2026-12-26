@@ -467,53 +467,350 @@ pub(crate) fn probe_addr_for_bind(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
-pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
-    use std::io::{Read, Write};
+const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 
-    let timeout = Duration::from_secs(2);
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthFraming {
+    Chunked,
+    ContentLength(usize),
+    CloseDelimited,
+}
+
+enum ChunkDecode {
+    Complete { body: Vec<u8>, consumed: usize },
+    Incomplete,
+    Invalid(&'static str),
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn find_crlf(slice: &[u8]) -> Result<Option<usize>, &'static str> {
+    for (idx, &b) in slice.iter().enumerate() {
+        if b == b'\n' {
+            return Err("bare LF in HTTP framing");
+        }
+        if b == b'\r' {
+            if idx + 1 == slice.len() {
+                return Ok(None);
+            }
+            if slice[idx + 1] == b'\n' {
+                return Ok(Some(idx));
+            }
+            return Err("bare CR in HTTP framing");
+        }
+    }
+    Ok(None)
+}
+
+fn validate_header_field_line(line: &str) -> Result<(&str, &str), &'static str> {
+    if line.is_empty() || line.starts_with([' ', '\t']) {
+        return Err("invalid HTTP header line");
+    }
+    let Some((name, raw_value)) = line.split_once(':') else {
+        return Err("missing colon in HTTP header");
+    };
+    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        return Err("invalid HTTP header name");
+    }
+    Ok((name, raw_value.trim_matches([' ', '\t'])))
+}
+
+fn parse_health_headers(raw: &[u8]) -> Result<HealthFraming, String> {
+    let header_text = std::str::from_utf8(raw)
+        .map_err(|_| "healthcheck response headers are not valid UTF-8".to_string())?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "healthcheck missing HTTP status line".to_string())?;
+    if status_line.contains(['\r', '\n']) {
+        return Err("healthcheck malformed HTTP status line".to_string());
+    }
+    let rest = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| format!("healthcheck unexpected HTTP status: {status_line}"))?;
+    let after_code = rest
+        .strip_prefix("200")
+        .ok_or_else(|| format!("healthcheck unexpected HTTP status: {status_line}"))?;
+    if !after_code.is_empty() && !after_code.starts_with(' ') {
+        return Err(format!("healthcheck unexpected HTTP status: {status_line}"));
+    }
+
+    let mut has_transfer_encoding = false;
+    let mut transfer_codings: Vec<String> = Vec::new();
+    let mut content_length: Option<usize> = None;
+
+    for line in lines {
+        if line.contains(['\r', '\n']) {
+            return Err("healthcheck malformed HTTP header line ending".to_string());
+        }
+        let (name, value) = validate_header_field_line(line)
+            .map_err(|msg| format!("healthcheck malformed HTTP header: {msg}"))?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+            for coding in value.split(',') {
+                let coding = coding.trim_matches([' ', '\t']);
+                if !coding.is_empty() {
+                    transfer_codings.push(coding.to_ascii_lowercase());
+                }
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("healthcheck response contains duplicate Content-Length".to_string());
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("healthcheck response has invalid Content-Length".to_string());
+            }
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| "healthcheck response has invalid Content-Length".to_string())?;
+            content_length = Some(parsed);
+        }
+    }
+
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(
+            "healthcheck response contains both Transfer-Encoding and Content-Length".to_string(),
+        );
+    }
+    if has_transfer_encoding {
+        if transfer_codings.len() != 1 || transfer_codings[0] != "chunked" {
+            return Err("healthcheck response has unsupported Transfer-Encoding".to_string());
+        }
+        Ok(HealthFraming::Chunked)
+    } else if let Some(len) = content_length {
+        Ok(HealthFraming::ContentLength(len))
+    } else {
+        Ok(HealthFraming::CloseDelimited)
+    }
+}
+
+fn decode_chunked_body(input: &[u8]) -> ChunkDecode {
+    let mut pos = 0usize;
+    let mut body = Vec::new();
+
+    loop {
+        let crlf_rel = match find_crlf(&input[pos..]) {
+            Ok(Some(idx)) => idx,
+            Ok(None) => return ChunkDecode::Incomplete,
+            Err(msg) => return ChunkDecode::Invalid(msg),
+        };
+        let line = &input[pos..pos + crlf_rel];
+        pos += crlf_rel + 2;
+
+        let size_part = match line.iter().position(|&b| b == b';') {
+            Some(semi) => {
+                let mut end = semi;
+                while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
+                    end -= 1;
+                }
+                &line[..end]
+            }
+            None => line,
+        };
+        if size_part.is_empty()
+            || size_part.len() > 16
+            || !size_part.iter().all(|b| b.is_ascii_hexdigit())
+        {
+            return ChunkDecode::Invalid("invalid chunk size");
+        }
+        let Ok(size_str) = std::str::from_utf8(size_part) else {
+            return ChunkDecode::Invalid("invalid chunk size");
+        };
+        let Ok(chunk_size) = usize::from_str_radix(size_str, 16) else {
+            return ChunkDecode::Invalid("chunk size overflow");
+        };
+
+        if chunk_size == 0 {
+            loop {
+                let trailer_rel = match find_crlf(&input[pos..]) {
+                    Ok(Some(idx)) => idx,
+                    Ok(None) => return ChunkDecode::Incomplete,
+                    Err(msg) => return ChunkDecode::Invalid(msg),
+                };
+                let trailer = &input[pos..pos + trailer_rel];
+                pos += trailer_rel + 2;
+                if trailer.is_empty() {
+                    return ChunkDecode::Complete {
+                        body,
+                        consumed: pos,
+                    };
+                }
+                let Ok(trailer_str) = std::str::from_utf8(trailer) else {
+                    return ChunkDecode::Invalid("non-UTF-8 chunk trailer");
+                };
+                if validate_header_field_line(trailer_str).is_err() {
+                    return ChunkDecode::Invalid("malformed chunk trailer");
+                }
+            }
+        }
+
+        if chunk_size > MAX_HEALTH_RESPONSE_BYTES
+            || body.len().saturating_add(chunk_size) > MAX_HEALTH_RESPONSE_BYTES
+        {
+            return ChunkDecode::Invalid("chunked body exceeds size limit");
+        }
+        if input.len() - pos < chunk_size + 2 {
+            return ChunkDecode::Incomplete;
+        }
+        if &input[pos + chunk_size..pos + chunk_size + 2] != b"\r\n" {
+            return ChunkDecode::Invalid("missing CRLF after chunk data");
+        }
+        body.extend_from_slice(&input[pos..pos + chunk_size]);
+        pos += chunk_size + 2;
+    }
+}
+
+fn remaining_until(deadline: std::time::Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "healthcheck timed out".to_string())
+}
+
+pub(crate) fn probe_health(addr: SocketAddr) -> Result<(), String> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, remaining_until(deadline)?)
         .map_err(|e| format!("healthcheck connect failed: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("healthcheck read timeout failed: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
 
     let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let req_bytes = request.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        stream
+            .set_write_timeout(Some(remaining_until(deadline)?))
+            .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => return Err("healthcheck write closed early".to_string()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("healthcheck write failed: {e}")),
+        }
+    }
     stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("healthcheck write failed: {e}"))?;
+        .set_write_timeout(Some(remaining_until(deadline)?))
+        .map_err(|e| format!("healthcheck write timeout failed: {e}"))?;
     stream
         .flush()
         .map_err(|e| format!("healthcheck flush failed: {e}"))?;
 
     let mut response = Vec::new();
-    stream
-        .take(4096)
-        .read_to_end(&mut response)
-        .map_err(|e| format!("healthcheck read failed: {e}"))?;
+    let mut parsed_headers: Option<(usize, HealthFraming)> = None;
+    let mut buf = [0u8; 1024];
 
-    let header_end = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "healthcheck received malformed HTTP response".to_string())?;
-    let header_text = std::str::from_utf8(&response[..header_end])
-        .map_err(|_| "healthcheck response headers are not valid UTF-8".to_string())?;
-    let status_line = header_text
-        .lines()
-        .next()
-        .ok_or_else(|| "healthcheck missing HTTP status line".to_string())?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or("");
-    let status_code = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") || status_code != "200" {
-        return Err(format!("healthcheck unexpected HTTP status: {status_line}"));
-    }
+    let decoded_body = loop {
+        if parsed_headers.is_none() {
+            if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                let framing = parse_health_headers(&response[..header_end])?;
+                let body_start = header_end + 4;
+                if let HealthFraming::ContentLength(len) = framing {
+                    if body_start.saturating_add(len) > MAX_HEALTH_RESPONSE_BYTES {
+                        return Err("healthcheck response exceeds size limit".to_string());
+                    }
+                }
+                parsed_headers = Some((body_start, framing));
+            } else if response.len() >= MAX_HEALTH_RESPONSE_BYTES {
+                return Err("healthcheck response headers exceed size limit".to_string());
+            }
+        }
 
-    let body = &response[header_end + 4..];
-    let payload: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("healthcheck invalid JSON body: {e}"))?;
+        if let Some((body_start, framing)) = parsed_headers {
+            let raw_body = &response[body_start..];
+            match framing {
+                HealthFraming::ContentLength(len) => {
+                    if raw_body.len() > len {
+                        return Err("healthcheck response body exceeds Content-Length".to_string());
+                    }
+                    if raw_body.len() == len {
+                        break raw_body.to_vec();
+                    }
+                }
+                HealthFraming::Chunked => match decode_chunked_body(raw_body) {
+                    ChunkDecode::Complete { body, consumed } => {
+                        if consumed != raw_body.len() {
+                            return Err("healthcheck unexpected trailing bytes after chunked body"
+                                .to_string());
+                        }
+                        break body;
+                    }
+                    ChunkDecode::Invalid(msg) => {
+                        return Err(format!("healthcheck invalid chunked body: {msg}"));
+                    }
+                    ChunkDecode::Incomplete => {
+                        if response.len() >= MAX_HEALTH_RESPONSE_BYTES {
+                            return Err("healthcheck response exceeds size limit".to_string());
+                        }
+                    }
+                },
+                HealthFraming::CloseDelimited => {
+                    if response.len() > MAX_HEALTH_RESPONSE_BYTES {
+                        return Err("healthcheck response exceeds size limit".to_string());
+                    }
+                }
+            }
+        }
+
+        let max_read = (MAX_HEALTH_RESPONSE_BYTES + 1)
+            .saturating_sub(response.len())
+            .min(buf.len());
+        if max_read == 0 {
+            return Err("healthcheck response exceeds size limit".to_string());
+        }
+
+        stream
+            .set_read_timeout(Some(remaining_until(deadline)?))
+            .map_err(|e| format!("healthcheck read timeout failed: {e}"))?;
+        match stream.read(&mut buf[..max_read]) {
+            Ok(0) => match parsed_headers {
+                None => return Err("healthcheck received malformed HTTP response".to_string()),
+                Some((body_start, HealthFraming::ContentLength(len))) => {
+                    let raw_body = &response[body_start..];
+                    if raw_body.len() != len {
+                        return Err(
+                            "healthcheck response truncated before Content-Length".to_string()
+                        );
+                    }
+                    break raw_body.to_vec();
+                }
+                Some((_, HealthFraming::Chunked)) => {
+                    return Err("healthcheck truncated chunked response".to_string());
+                }
+                Some((body_start, HealthFraming::CloseDelimited)) => {
+                    if response.len() > MAX_HEALTH_RESPONSE_BYTES {
+                        return Err("healthcheck response exceeds size limit".to_string());
+                    }
+                    break response[body_start..].to_vec();
+                }
+            },
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("healthcheck read failed: {e}")),
+        }
+    };
+
+    let payload: serde_json::Value = serde_json::from_slice(&decoded_body)
+        .map_err(|e| format!("healthcheck invalid JSON body: {e}"))?;
     if payload.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err("healthcheck service reported not ready".to_string());
     }
@@ -3004,6 +3301,40 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
         );
         assert!(probe_health(ok_addr).is_ok());
+
+        let http10_close_addr = serve_once(
+            b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(http10_close_addr).is_ok());
+
+        let chunked_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ntransfer-encoding: Chunked\r\n\r\n7\r\n{\"ready\r\n7\r\n\":true}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        );
+        assert!(probe_health(chunked_addr).is_ok());
+
+        // Truncated Content-Length: 100 with only 14 body bytes MUST fail.
+        let truncated_cl_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(truncated_cl_addr).is_err());
+
+        // Both Transfer-Encoding and Content-Length MUST fail.
+        let both_framing_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 14\r\n\r\ne\r\n{\"ready\":true}\r\n0\r\n\r\n",
+        );
+        assert!(probe_health(both_framing_addr).is_err());
+
+        // Duplicate Content-Length MUST fail.
+        let dup_cl_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Length: 14\r\n\r\n{\"ready\":true}",
+        );
+        assert!(probe_health(dup_cl_addr).is_err());
+
+        // Truncated chunked response (missing final 0\r\n\r\n) MUST fail.
+        let truncated_chunked_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\n{\"ready\":true}\r\n",
+        );
+        assert!(probe_health(truncated_chunked_addr).is_err());
 
         let not_ready_addr = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",

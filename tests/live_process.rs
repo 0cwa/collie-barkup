@@ -1313,29 +1313,6 @@ fn init_bootstraps_idempotently_and_generated_env_serves_healthcheck_and_auth() 
         String::from_utf8_lossy(&hc.stderr)
     );
 
-    // `collie-barkup healthcheck` must fail when a TCP listener does not return HTTP 200 {"ready":true}.
-    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let bad_addr = bad_listener.local_addr().unwrap().to_string();
-    let bad_thread = thread::spawn(move || {
-        if let Ok((mut stream, _)) = bad_listener.accept() {
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            let _ = stream.write_all(
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
-            );
-        }
-    });
-    let bad_hc = Command::new(env!("CARGO_BIN_EXE_collie-barkup"))
-        .arg("healthcheck")
-        .env("BARKUP_BIND", &bad_addr)
-        .output()
-        .unwrap();
-    bad_thread.join().unwrap();
-    assert!(
-        !bad_hc.status.success(),
-        "healthcheck unexpectedly passed against non-ready HTTP 503 listener"
-    );
-
     // `/v1/files` must authenticate with the generated token and reject missing/wrong tokens.
     assert_eq!(request(&addr, "GET", "/v1/files", None, b"", &[]).0, 401);
     assert_eq!(

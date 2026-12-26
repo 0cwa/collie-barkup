@@ -53,6 +53,25 @@ struct ParsedEnv {
     state_dir: Option<String>,
     bind: Option<String>,
     token_file: Option<String>,
+    token: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+struct ExpectedServiceConfig {
+    data_dir: PathBuf,
+    state_dir: PathBuf,
+    bind: SocketAddr,
+    token_file: Option<PathBuf>,
+    inline_token: Option<String>,
+}
+
+#[cfg(unix)]
+struct AdoptedConfig {
+    data_dir: PathBuf,
+    state_dir: PathBuf,
+    reported_token_file: Option<PathBuf>,
+    service: ExpectedServiceConfig,
 }
 
 pub async fn run(args: &InitArgs) -> Result<Value, String> {
@@ -152,6 +171,117 @@ pub async fn run(args: &InitArgs) -> Result<Value, String> {
 }
 
 #[cfg(unix)]
+fn push_unique_outcome(target: &mut Vec<&'static str>, other: &[&'static str], item: &'static str) {
+    if !target.contains(&item) && !other.contains(&item) {
+        target.push(item);
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn adopt_existing_env(
+    config_dir: &Path,
+    config_dir_fd: &fs::File,
+    default_token_file: &Path,
+    env_file: &Path,
+    systemd_user: bool,
+    systemd_plan: Option<(&Path, &Path)>,
+    created: &mut Vec<&'static str>,
+    kept: &mut Vec<&'static str>,
+) -> Result<AdoptedConfig, String> {
+    let parsed = read_and_validate_existing_env(config_dir_fd, systemd_user)?;
+    push_unique_outcome(kept, created, "env_file");
+
+    let eff_data =
+        resolve_and_validate_path(Path::new(parsed.data.as_deref().ok_or_else(|| {
+            "invalid_configuration: existing env file must set BARKUP_DATA".to_string()
+        })?))?;
+    let (eff_state, eff_state_distinct) = match parsed.state_dir.as_deref() {
+        Some(v) => {
+            let resolved = resolve_and_validate_path(Path::new(v))?;
+            let distinct = resolved != eff_data;
+            (resolved, distinct)
+        }
+        None => (eff_data.clone(), false),
+    };
+    let eff_bind = match parsed.bind.as_deref() {
+        Some(v) => parse_bind_addr(v)?,
+        None => parse_bind_addr(DEFAULT_BIND)?,
+    };
+    let eff_token_file = match parsed.token_file.as_deref() {
+        Some(v) => Some(resolve_and_validate_path(Path::new(v))?),
+        None => None,
+    };
+
+    let extra_token = eff_token_file
+        .as_deref()
+        .filter(|p| *p != default_token_file);
+    check_no_path_collisions(
+        config_dir,
+        &eff_data,
+        eff_state_distinct.then_some(eff_state.as_path()),
+        default_token_file,
+        env_file,
+        extra_token,
+        systemd_plan,
+    )?;
+
+    let (_, data_outcome) = ensure_private_dir(&eff_data)?;
+    match data_outcome {
+        ItemOutcome::Created => push_unique_outcome(created, kept, "data_dir"),
+        ItemOutcome::Kept => push_unique_outcome(kept, created, "data_dir"),
+    }
+    if eff_state_distinct {
+        let (_, state_outcome) = ensure_private_dir(&eff_state)?;
+        match state_outcome {
+            ItemOutcome::Created => push_unique_outcome(created, kept, "state_dir"),
+            ItemOutcome::Kept => push_unique_outcome(kept, created, "state_dir"),
+        }
+    }
+
+    let reported_token = match eff_token_file {
+        Some(ref tf) if tf == default_token_file => {
+            match ensure_file_atomic_at(config_dir_fd, "token", 0o600, true, generate_token_bytes)?
+            {
+                ItemOutcome::Created => push_unique_outcome(created, kept, "token_file"),
+                ItemOutcome::Kept => {
+                    verify_token_file_at(config_dir_fd, "token")?;
+                    push_unique_outcome(kept, created, "token_file");
+                }
+            }
+            Some(default_token_file.to_path_buf())
+        }
+        Some(ref tf) => {
+            verify_external_token_file(tf)?;
+            push_unique_outcome(kept, created, "token_file");
+            Some(tf.clone())
+        }
+        None => {
+            if entry_exists_at(config_dir_fd, "token")? {
+                verify_token_file_at(config_dir_fd, "token")?;
+                push_unique_outcome(kept, created, "token_file");
+                Some(default_token_file.to_path_buf())
+            } else {
+                None
+            }
+        }
+    };
+
+    Ok(AdoptedConfig {
+        data_dir: eff_data.clone(),
+        state_dir: eff_state.clone(),
+        reported_token_file: reported_token,
+        service: ExpectedServiceConfig {
+            data_dir: eff_data,
+            state_dir: eff_state,
+            bind: eff_bind,
+            token_file: eff_token_file,
+            inline_token: parsed.token,
+        },
+    })
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn run_unix(
     args: &InitArgs,
@@ -174,106 +304,21 @@ async fn run_unix(
     }
 
     let env_existed = entry_exists_at(&config_dir_fd, "env")?;
+    let systemd_paths = systemd_plan
+        .as_ref()
+        .map(|(d, p, _)| (d.as_path(), p.as_path()));
 
-    let (
-        effective_data_dir,
-        effective_state_dir,
-        reported_token_file,
-        effective_bind,
-        expected_env_data,
-        expected_env_token_file,
-    ) = if env_existed {
-        let parsed = read_and_validate_existing_env(&config_dir_fd, args.systemd_user)?;
-        kept.push("env_file");
-
-        let eff_data = match parsed.data.as_deref() {
-            Some(v) => resolve_and_validate_path(Path::new(v))?,
-            None => data_dir.to_path_buf(),
-        };
-        let (eff_state, eff_state_distinct) = match parsed.state_dir.as_deref() {
-            Some(v) => {
-                let resolved = resolve_and_validate_path(Path::new(v))?;
-                let distinct = resolved != eff_data;
-                (resolved, distinct)
-            }
-            None => (eff_data.clone(), false),
-        };
-        let eff_bind = match parsed.bind.as_deref() {
-            Some(v) => parse_bind_addr(v)?,
-            None => parse_bind_addr(DEFAULT_BIND)?,
-        };
-        let eff_token = match parsed.token_file.as_deref() {
-            Some(v) => Some(resolve_and_validate_path(Path::new(v))?),
-            None => None,
-        };
-
-        let extra_token = eff_token.as_deref().filter(|p| *p != default_token_file);
-        check_no_path_collisions(
+    let adopted = if env_existed {
+        adopt_existing_env(
             config_dir,
-            &eff_data,
-            eff_state_distinct.then_some(eff_state.as_path()),
+            &config_dir_fd,
             default_token_file,
             env_file,
-            extra_token,
-            systemd_plan
-                .as_ref()
-                .map(|(d, p, _)| (d.as_path(), p.as_path())),
-        )?;
-
-        let (_, data_outcome) = ensure_private_dir(&eff_data)?;
-        match data_outcome {
-            ItemOutcome::Created => created.push("data_dir"),
-            ItemOutcome::Kept => kept.push("data_dir"),
-        }
-        if eff_state_distinct {
-            let (_, state_outcome) = ensure_private_dir(&eff_state)?;
-            match state_outcome {
-                ItemOutcome::Created => created.push("state_dir"),
-                ItemOutcome::Kept => kept.push("state_dir"),
-            }
-        }
-
-        let reported_token = match eff_token {
-            Some(ref tf) if tf == default_token_file => {
-                match ensure_file_atomic_at(
-                    &config_dir_fd,
-                    "token",
-                    0o600,
-                    true,
-                    generate_token_bytes,
-                )? {
-                    ItemOutcome::Created => created.push("token_file"),
-                    ItemOutcome::Kept => {
-                        verify_token_file_at(&config_dir_fd, "token")?;
-                        kept.push("token_file");
-                    }
-                }
-                Some(default_token_file.to_path_buf())
-            }
-            Some(tf) => {
-                verify_external_token_file(&tf)?;
-                kept.push("token_file");
-                Some(tf)
-            }
-            None => {
-                if entry_exists_at(&config_dir_fd, "token")? {
-                    verify_token_file_at(&config_dir_fd, "token")?;
-                    kept.push("token_file");
-                    Some(default_token_file.to_path_buf())
-                } else {
-                    None
-                }
-            }
-        };
-
-        (
-            eff_data,
-            eff_state,
-            reported_token,
-            eff_bind,
-            parsed.data,
-            parsed.token_file,
-        )
+            args.systemd_user,
+            systemd_paths,
+            &mut created,
+            &mut kept,
+        )?
     } else {
         let (_, data_outcome) = ensure_private_dir(data_dir)?;
         match data_outcome {
@@ -307,43 +352,32 @@ async fn run_unix(
         })? {
             ItemOutcome::Created => {
                 created.push("env_file");
-                (
-                    data_dir.to_path_buf(),
-                    state_dir.to_path_buf(),
-                    Some(default_token_file.to_path_buf()),
-                    bind_addr,
-                    Some(data_dir.to_string_lossy().into_owned()),
-                    Some(default_token_file.to_string_lossy().into_owned()),
-                )
+                AdoptedConfig {
+                    data_dir: data_dir.to_path_buf(),
+                    state_dir: state_dir.to_path_buf(),
+                    reported_token_file: Some(default_token_file.to_path_buf()),
+                    service: ExpectedServiceConfig {
+                        data_dir: data_dir.to_path_buf(),
+                        state_dir: state_dir.to_path_buf(),
+                        bind: bind_addr,
+                        token_file: Some(default_token_file.to_path_buf()),
+                        inline_token: None,
+                    },
+                }
             }
             ItemOutcome::Kept => {
-                // Another process won the race to publish `env`; validate it fail-closed.
-                let parsed = read_and_validate_existing_env(&config_dir_fd, args.systemd_user)?;
-                kept.push("env_file");
-                let eff_data = match parsed.data.as_deref() {
-                    Some(v) => resolve_and_validate_path(Path::new(v))?,
-                    None => data_dir.to_path_buf(),
-                };
-                let eff_state = match parsed.state_dir.as_deref() {
-                    Some(v) => resolve_and_validate_path(Path::new(v))?,
-                    None => eff_data.clone(),
-                };
-                let eff_bind = match parsed.bind.as_deref() {
-                    Some(v) => parse_bind_addr(v)?,
-                    None => parse_bind_addr(DEFAULT_BIND)?,
-                };
-                let eff_token = match parsed.token_file.as_deref() {
-                    Some(v) => Some(resolve_and_validate_path(Path::new(v))?),
-                    None => Some(default_token_file.to_path_buf()),
-                };
-                (
-                    eff_data,
-                    eff_state,
-                    eff_token,
-                    eff_bind,
-                    parsed.data,
-                    parsed.token_file,
-                )
+                // Another process won the race to publish `env`; run the exact same
+                // existing-env validation and directory/token checks fail-closed.
+                adopt_existing_env(
+                    config_dir,
+                    &config_dir_fd,
+                    default_token_file,
+                    env_file,
+                    args.systemd_user,
+                    systemd_paths,
+                    &mut created,
+                    &mut kept,
+                )?
             }
         }
     };
@@ -365,12 +399,7 @@ async fn run_unix(
         systemd_unit_out = Some(unit_path.to_string_lossy().into_owned());
 
         if args.enable {
-            enable_and_verify_systemd_user(
-                expected_env_data.as_deref(),
-                expected_env_token_file.as_deref(),
-                effective_bind,
-            )
-            .await?;
+            enable_and_verify_systemd_user(&adopted.service).await?;
             enabled = true;
             ready = true;
         }
@@ -380,9 +409,9 @@ async fn run_unix(
         "created": created,
         "kept": kept,
         "config_dir": config_dir.to_string_lossy(),
-        "data_dir": effective_data_dir.to_string_lossy(),
-        "state_dir": effective_state_dir.to_string_lossy(),
-        "token_file": reported_token_file.map(|p| p.to_string_lossy().into_owned()),
+        "data_dir": adopted.data_dir.to_string_lossy(),
+        "state_dir": adopted.state_dir.to_string_lossy(),
+        "token_file": adopted.reported_token_file.map(|p| p.to_string_lossy().into_owned()),
         "env_file": env_file.to_string_lossy(),
         "systemd_unit": systemd_unit_out,
         "enabled": enabled,
@@ -400,37 +429,49 @@ fn parse_bind_addr(value: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+fn resolve_default_path(path: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_and_validate_path(path)?;
+    #[cfg(unix)]
+    {
+        canonicalize_root_symlink_prefix(&resolved)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(resolved)
+    }
+}
+
 fn default_config_dir() -> Result<PathBuf, String> {
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         let base = PathBuf::from(xdg);
         if base.is_absolute() {
-            return resolve_and_validate_path(&base.join("collie-barkup"));
+            return resolve_default_path(&base.join("collie-barkup"));
         }
     }
     let home = home_dir()?;
-    resolve_and_validate_path(&home.join(".config").join("collie-barkup"))
+    resolve_default_path(&home.join(".config").join("collie-barkup"))
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let base = PathBuf::from(xdg);
         if base.is_absolute() {
-            return resolve_and_validate_path(&base.join("collie-barkup"));
+            return resolve_default_path(&base.join("collie-barkup"));
         }
     }
     let home = home_dir()?;
-    resolve_and_validate_path(&home.join(".local").join("share").join("collie-barkup"))
+    resolve_default_path(&home.join(".local").join("share").join("collie-barkup"))
 }
 
 fn systemd_user_dir() -> Result<PathBuf, String> {
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         let base = PathBuf::from(xdg);
         if base.is_absolute() {
-            return resolve_and_validate_path(&base.join("systemd").join("user"));
+            return resolve_default_path(&base.join("systemd").join("user"));
         }
     }
     let home = home_dir()?;
-    resolve_and_validate_path(&home.join(".config").join("systemd").join("user"))
+    resolve_default_path(&home.join(".config").join("systemd").join("user"))
 }
 
 fn home_dir() -> Result<PathBuf, String> {
@@ -734,6 +775,7 @@ fn parse_env_file(content: &str) -> Result<ParsedEnv, String> {
         state_dir: vars.remove("BARKUP_STATE_DIR"),
         bind: vars.remove("BARKUP_BIND"),
         token_file: vars.remove("BARKUP_TOKEN_FILE"),
+        token: vars.remove("BARKUP_TOKEN"),
     })
 }
 
@@ -824,12 +866,12 @@ fn escape_systemd_quoted(value: &str) -> Result<String, String> {
 ///
 /// Systemd expects `EnvironmentFile=` to start directly with `/` (surrounding quotes
 /// are rejected as non-absolute), expands `%` specifiers (escaped via `%%`), does not
-/// expand `$VAR`, and interprets glob metacharacters (`*`, `?`, `[`) as wildcards.
+/// expand `$VAR`, and treats backslashes and glob metacharacters (`\`, `*`, `?`, `[`)
+/// specially.
 fn escape_systemd_env_file_path(value: &str) -> Result<String, String> {
     if !value.starts_with('/')
         || value.chars().any(|c| c.is_control())
-        || value.ends_with('\\')
-        || value.contains(['*', '?', '['])
+        || value.contains(['\\', '*', '?', '['])
     {
         return Err("invalid_path: EnvironmentFile path is not safe for systemd".to_string());
     }
@@ -862,7 +904,6 @@ fn render_systemd_user_unit(exe_path: &str, env_path: &str) -> Result<String, St
          UMask=0077\n\
          NoNewPrivileges=yes\n\
          MemoryMax=512M\n\
-         TasksMax=64\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -893,55 +934,228 @@ fn is_safe_parent_dir(meta: &fs::Metadata, uid: u32) -> bool {
     meta.is_dir() && owner_ok && protects_entries
 }
 
-/// Walk from the deepest existing ancestor to `dir`, verifying every directory along the way
-/// is safe and creating missing directories via anchored `mkdirat` + `openat(O_NOFOLLOW)`.
 #[cfg(unix)]
-fn open_or_create_safe_dir_chain(dir: &Path) -> Result<fs::File, String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+fn is_root_non_writable_dir(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(unix)]
+fn open_root_dir_verified(uid: u32) -> Result<fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut existing = dir.to_path_buf();
-    let mut missing = Vec::new();
-    loop {
-        match fs::symlink_metadata(&existing) {
-            Ok(_) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let name = file_name_str(&existing)?.to_string();
-                missing.push(name);
-                existing = existing
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .ok_or_else(|| "invalid_path: missing parent directory".to_string())?
-                    .to_path_buf();
-            }
-            Err(_) => return Err("unsafe_file: cannot inspect parent directory".to_string()),
-        }
-    }
-
-    let uid = unsafe { libc::geteuid() };
-    let mut cur_fd = fs::OpenOptions::new()
+    let root_fd = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&existing)
-        .map_err(|_| "unsafe_file: parent directory is missing or is a symlink".to_string())?;
-    let meta = cur_fd
+        .open("/")
+        .map_err(|_| "unsafe_file: cannot open filesystem root".to_string())?;
+    let meta = root_fd
         .metadata()
-        .map_err(|_| "unsafe_file: cannot stat parent directory".to_string())?;
+        .map_err(|_| "unsafe_file: cannot stat filesystem root".to_string())?;
     if !is_safe_parent_dir(&meta, uid) {
-        return Err(
-            "unsafe_file: parent directory has unsafe ownership or permissions".to_string(),
-        );
+        return Err("unsafe_file: filesystem root has unsafe ownership or permissions".to_string());
     }
+    Ok(root_fd)
+}
 
-    for name in missing.into_iter().rev() {
-        let c_name = cstring_name(&name)?;
-        let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err("unsafe_file: failed to create parent directory".to_string());
+#[cfg(unix)]
+fn readlink_at(dir: &fs::File, c_name: &std::ffi::CString) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return Err("unsafe_file: failed to read symlink target".to_string());
+    }
+    buf.truncate(n as usize);
+    let path = PathBuf::from(OsString::from_vec(buf));
+    validate_path_chars(&path)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn expand_symlink_target(
+    resolved_parent: &Path,
+    target: &Path,
+    remaining: &std::collections::VecDeque<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    let mut rebuilt = if target.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        resolved_parent.to_path_buf()
+    };
+    for comp in target.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if !rebuilt.pop() {
+                    return Err("unsafe_file: symlink target escapes filesystem root".to_string());
+                }
+            }
+            Component::Normal(name) => rebuilt.push(name),
+            Component::Prefix(_) => {
+                return Err("unsafe_file: invalid symlink target".to_string());
             }
         }
+    }
+    for rest in remaining {
+        rebuilt.push(rest);
+    }
+    validate_path_chars(&rebuilt)?;
+    if rebuilt.parent().is_none() || rebuilt.file_name().is_none() {
+        return Err("invalid_path: path cannot be the filesystem root".to_string());
+    }
+    Ok(rebuilt)
+}
+
+/// Walk a default path from `/` component-by-component, validating every existing
+/// ancestor directory and canonicalizing only root-owned symlinks inside a
+/// root-owned non-writable prefix (for example `/home -> var/home` on Fedora Atomic).
+#[cfg(unix)]
+fn canonicalize_root_symlink_prefix(path: &Path) -> Result<PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    const MAX_SYMLINK_HOPS: usize = 8;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut current = path.to_path_buf();
+
+    for hop in 0..=MAX_SYMLINK_HOPS {
+        let mut remaining: VecDeque<std::ffi::OsString> = VecDeque::new();
+        for component in current.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => remaining.push_back(name.to_os_string()),
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err("invalid_path: invalid path component".to_string());
+                }
+            }
+        }
+
+        let mut cur_fd = open_root_dir_verified(uid)?;
+        let root_meta = cur_fd
+            .metadata()
+            .map_err(|_| "unsafe_file: cannot stat filesystem root".to_string())?;
+        let mut in_root_prefix = is_root_non_writable_dir(&root_meta);
+        let mut resolved = PathBuf::from("/");
+        let mut restarted = false;
+
+        while let Some(comp) = remaining.pop_front() {
+            let comp_str = comp
+                .to_str()
+                .ok_or_else(|| "invalid_path: path must be valid UTF-8".to_string())?;
+            let c_name = cstring_name(comp_str)?;
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw >= 0 {
+                // SAFETY: next_raw was returned by openat and is owned by next_fd.
+                let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
+                let next_meta = next_fd
+                    .metadata()
+                    .map_err(|_| "unsafe_file: cannot stat ancestor directory".to_string())?;
+                if !is_safe_parent_dir(&next_meta, uid) {
+                    return Err(
+                        "unsafe_file: parent directory has unsafe ownership or permissions"
+                            .to_string(),
+                    );
+                }
+                in_root_prefix = in_root_prefix && is_root_non_writable_dir(&next_meta);
+                resolved.push(&comp);
+                cur_fd = next_fd;
+                continue;
+            }
+
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                resolved.push(&comp);
+                for rest in remaining {
+                    resolved.push(rest);
+                }
+                validate_path_chars(&resolved)?;
+                return Ok(resolved);
+            }
+
+            let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    cur_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut stat_buf,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let is_symlink =
+                rc == 0 && (stat_buf.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32;
+            if is_symlink {
+                if !in_root_prefix || stat_buf.st_uid != 0 || remaining.is_empty() {
+                    return Err("unsafe_file: symlink in path is not allowed".to_string());
+                }
+                if hop == MAX_SYMLINK_HOPS {
+                    return Err(
+                        "unsafe_file: too many symlinks while resolving default path".to_string(),
+                    );
+                }
+                let target = readlink_at(&cur_fd, &c_name)?;
+                current = expand_symlink_target(&resolved, &target, &remaining)?;
+                restarted = true;
+                break;
+            }
+
+            return Err(
+                "unsafe_file: parent directory is missing, inaccessible, or not a directory"
+                    .to_string(),
+            );
+        }
+
+        if !restarted {
+            validate_path_chars(&resolved)?;
+            return Ok(resolved);
+        }
+    }
+
+    Err("unsafe_file: too many symlinks while resolving default path".to_string())
+}
+
+/// Walk an existing directory path from `/` component-by-component using
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and validate ownership
+/// and permissions at every ancestor component.
+#[cfg(unix)]
+fn open_safe_dir_from_root(dir: &Path) -> Result<fs::File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if !dir.is_absolute() {
+        return Err("invalid_path: directory path must be absolute".to_string());
+    }
+    let uid = unsafe { libc::geteuid() };
+    let mut cur_fd = open_root_dir_verified(uid)?;
+
+    for component in dir.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(n) => n
+                .to_str()
+                .ok_or_else(|| "invalid_path: path must be valid UTF-8".to_string())?,
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err("invalid_path: invalid directory path component".to_string());
+            }
+        };
+        let c_name = cstring_name(name)?;
         let next_raw = unsafe {
             libc::openat(
                 cur_fd.as_raw_fd(),
@@ -950,13 +1164,89 @@ fn open_or_create_safe_dir_chain(dir: &Path) -> Result<fs::File, String> {
             )
         };
         if next_raw < 0 {
-            return Err("unsafe_file: failed to open created parent directory".to_string());
+            return Err(
+                "unsafe_file: ancestor directory is missing, inaccessible, or a symlink"
+                    .to_string(),
+            );
         }
         // SAFETY: next_raw was returned by openat and is owned by next_fd.
         let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
         let next_meta = next_fd
             .metadata()
-            .map_err(|_| "unsafe_file: cannot stat created parent directory".to_string())?;
+            .map_err(|_| "unsafe_file: cannot stat ancestor directory".to_string())?;
+        if !is_safe_parent_dir(&next_meta, uid) {
+            return Err(
+                "unsafe_file: parent directory has unsafe ownership or permissions".to_string(),
+            );
+        }
+        cur_fd = next_fd;
+    }
+
+    Ok(cur_fd)
+}
+
+/// Walk from `/` to `dir` component-by-component using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+/// validating ownership and permissions at every ancestor component and creating missing
+/// directories via anchored `mkdirat` + `openat(O_NOFOLLOW)`.
+#[cfg(unix)]
+fn open_or_create_safe_dir_chain(dir: &Path) -> Result<fs::File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if !dir.is_absolute() {
+        return Err("invalid_path: directory path must be absolute".to_string());
+    }
+    let uid = unsafe { libc::geteuid() };
+    let mut cur_fd = open_root_dir_verified(uid)?;
+
+    for component in dir.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(n) => n
+                .to_str()
+                .ok_or_else(|| "invalid_path: path must be valid UTF-8".to_string())?,
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err("invalid_path: invalid directory path component".to_string());
+            }
+        };
+        let c_name = cstring_name(name)?;
+        let mut next_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(
+                    "unsafe_file: parent directory is missing, inaccessible, or a symlink"
+                        .to_string(),
+                );
+            }
+            let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
+            if rc != 0 {
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err("unsafe_file: failed to create parent directory".to_string());
+                }
+            }
+            next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err("unsafe_file: failed to open created parent directory".to_string());
+            }
+        }
+        // SAFETY: next_raw was returned by openat and is owned by next_fd.
+        let next_fd = unsafe { fs::File::from_raw_fd(next_raw) };
+        let next_meta = next_fd
+            .metadata()
+            .map_err(|_| "unsafe_file: cannot stat parent directory".to_string())?;
         if !is_safe_parent_dir(&next_meta, uid) {
             return Err(
                 "unsafe_file: parent directory has unsafe ownership or permissions".to_string(),
@@ -1225,18 +1515,25 @@ fn bounded_read(file: fs::File, max_bytes: u64) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(unix)]
-fn verify_token_file_content(file: fs::File) -> Result<(), String> {
-    let bytes = bounded_read(file, MAX_TOKEN_FILE_BYTES)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "invalid_configuration: existing token file is not valid UTF-8".to_string())?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+fn validate_token_str(token: &str) -> Result<(), String> {
+    if token.is_empty()
+        || (token.len() as u64) > MAX_TOKEN_FILE_BYTES
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
         return Err(
             "invalid_configuration: existing token must be non-empty printable ASCII without whitespace"
                 .to_string(),
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_token_file_content(file: fs::File) -> Result<(), String> {
+    let bytes = bounded_read(file, MAX_TOKEN_FILE_BYTES)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "invalid_configuration: existing token file is not valid UTF-8".to_string())?;
+    validate_token_str(text.trim())
 }
 
 #[cfg(unix)]
@@ -1247,18 +1544,12 @@ fn verify_token_file_at(dir: &fs::File, name: &str) -> Result<(), String> {
 
 #[cfg(unix)]
 fn verify_external_token_file(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "invalid_path: token file has no parent".to_string())?;
     let leaf = file_name_str(path)?;
-    let parent_fd = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-        .map_err(|_| "unsafe_file: token file parent is not an accessible directory".to_string())?;
+    let parent_fd = open_safe_dir_from_root(parent)?;
     verify_token_file_at(&parent_fd, leaf)
 }
 
@@ -1272,6 +1563,31 @@ fn read_and_validate_existing_env(
     let text = String::from_utf8(bytes)
         .map_err(|_| "invalid_configuration: existing env file is not valid UTF-8".to_string())?;
     let parsed = parse_env_file(&text)?;
+
+    if parsed.data.as_deref().is_none_or(str::is_empty) {
+        return Err("invalid_configuration: existing env file must set BARKUP_DATA".to_string());
+    }
+    if parsed.token_file.is_none() && parsed.token.is_none() {
+        return Err(
+            "invalid_configuration: existing env file must set BARKUP_TOKEN_FILE or BARKUP_TOKEN"
+                .to_string(),
+        );
+    }
+    if parsed.token_file.as_deref().is_some_and(str::is_empty) {
+        return Err(
+            "invalid_configuration: BARKUP_TOKEN_FILE in existing env file must not be empty"
+                .to_string(),
+        );
+    }
+    if parsed.state_dir.as_deref().is_some_and(str::is_empty) {
+        return Err(
+            "invalid_configuration: BARKUP_STATE_DIR in existing env file must not be empty"
+                .to_string(),
+        );
+    }
+    if let Some(tok) = parsed.token.as_deref() {
+        validate_token_str(tok)?;
+    }
 
     if require_absolute_for_systemd {
         for (name, val) in [
@@ -1476,12 +1792,58 @@ fn ensure_file_atomic_at(
 }
 
 #[cfg(unix)]
-async fn enable_and_verify_systemd_user(
-    expected_data_dir: Option<&str>,
-    expected_token_file: Option<&str>,
-    fallback_bind: SocketAddr,
-) -> Result<(), String> {
+fn systemctl_is_active(unit: &str) -> Result<bool, String> {
     use std::process::Command;
+
+    let output = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
+        .output()
+        .map_err(|_| {
+            format!("systemd_unavailable: failed to run systemctl --user is-active {unit}")
+        })?;
+    Ok(output.status.success())
+}
+
+#[cfg(unix)]
+fn systemctl_is_enabled(unit: &str) -> Result<bool, String> {
+    use std::process::Command;
+
+    let output = Command::new("systemctl")
+        .args(["--user", "is-enabled", unit])
+        .output()
+        .map_err(|_| {
+            format!("systemd_unavailable: failed to run systemctl --user is-enabled {unit}")
+        })?;
+    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "enabled")
+}
+
+#[cfg(unix)]
+async fn enable_and_verify_systemd_user(expected: &ExpectedServiceConfig) -> Result<(), String> {
+    enable_and_verify_systemd_user_with(
+        expected,
+        20,
+        std::time::Duration::from_millis(250),
+        active_service_listener,
+        crate::probe_health,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn enable_and_verify_systemd_user_with<F, P>(
+    expected: &ExpectedServiceConfig,
+    max_attempts: usize,
+    probe_interval: std::time::Duration,
+    find_listener: F,
+    probe_fn: P,
+) -> Result<(), String>
+where
+    F: Fn(&ExpectedServiceConfig) -> Option<(u32, String)>,
+    P: Fn(SocketAddr) -> Result<(), String> + Copy + Send + 'static,
+{
+    use std::process::Command;
+
+    const UNIT: &str = "collie-barkup.service";
 
     let reload = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -1493,59 +1855,92 @@ async fn enable_and_verify_systemd_user(
         return Err("systemd_unavailable: systemctl --user daemon-reload failed".to_string());
     }
 
-    let enable = Command::new("systemctl")
-        .args(["--user", "enable", "--now", "collie-barkup.service"])
-        .status()
-        .map_err(|_| {
-            "systemd_unavailable: failed to run systemctl --user enable --now collie-barkup.service"
-                .to_string()
-        })?;
-    if !enable.success() {
+    let was_active = systemctl_is_active(UNIT)?;
+    let was_enabled = systemctl_is_enabled(UNIT)?;
+
+    let mut started_by_us = false;
+    if !was_active {
+        started_by_us = true;
+        let start = Command::new("systemctl")
+            .args(["--user", "start", UNIT])
+            .status()
+            .map_err(|_| {
+                format!("systemd_unavailable: failed to run systemctl --user start {UNIT}")
+            })?;
+        if !start.success() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", UNIT])
+                .status();
+            return Err(format!(
+                "systemd_unavailable: systemctl --user start {UNIT} failed"
+            ));
+        }
+    }
+
+    let mut ready = false;
+    let probe_addr = crate::probe_addr_for_bind(expected.bind);
+    for attempt in 0..max_attempts {
+        if let Some((pid, inode)) = find_listener(expected) {
+            let probe_ok = tokio::task::spawn_blocking(move || probe_fn(probe_addr))
+                .await
+                .is_ok_and(|res| res.is_ok());
+            if probe_ok && find_listener(expected) == Some((pid, inode)) {
+                ready = true;
+                break;
+            }
+        }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(probe_interval).await;
+        }
+    }
+
+    if !ready {
+        if started_by_us {
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", UNIT])
+                .status();
+        }
         return Err(
-            "systemd_unavailable: systemctl --user enable --now collie-barkup.service failed"
+            "service_not_ready: collie-barkup.service did not pass live health verification"
                 .to_string(),
         );
     }
 
-    for _ in 0..20 {
-        if let Some((pid, bind_addr, inode)) =
-            active_service_listener(expected_data_dir, expected_token_file, fallback_bind)
-        {
-            let probe_addr = crate::probe_addr_for_bind(bind_addr);
-            let probe_ok = tokio::task::spawn_blocking(move || crate::probe_health(probe_addr))
-                .await
-                .is_ok_and(|res| res.is_ok());
-            if probe_ok
-                && active_service_listener(expected_data_dir, expected_token_file, fallback_bind)
-                    == Some((pid, bind_addr, inode))
-            {
-                return Ok(());
+    if !was_enabled {
+        let enable = Command::new("systemctl")
+            .args(["--user", "enable", UNIT])
+            .status()
+            .map_err(|_| {
+                if started_by_us {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "stop", UNIT])
+                        .status();
+                }
+                format!("systemd_unavailable: failed to run systemctl --user enable {UNIT}")
+            })?;
+        if !enable.success() {
+            if started_by_us {
+                let _ = Command::new("systemctl")
+                    .args(["--user", "stop", UNIT])
+                    .status();
             }
+            return Err(format!(
+                "systemd_unavailable: systemctl --user enable {UNIT} failed"
+            ));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 
-    Err(
-        "service_not_ready: collie-barkup.service did not pass live health verification"
-            .to_string(),
-    )
+    Ok(())
 }
 
 #[cfg(unix)]
-fn active_service_listener(
-    expected_data_dir: Option<&str>,
-    expected_token_file: Option<&str>,
-    fallback_bind: SocketAddr,
-) -> Option<(u32, SocketAddr, String)> {
+fn active_service_listener(expected: &ExpectedServiceConfig) -> Option<(u32, String)> {
     let pid = active_user_service_pid()?;
-    let bind_addr = verify_process_environ_and_bind(
-        pid,
-        expected_data_dir,
-        expected_token_file,
-        fallback_bind,
-    )?;
-    let inode = process_listener_inode(pid, bind_addr)?;
-    Some((pid, bind_addr, inode))
+    if !verify_process_environ(pid, expected) {
+        return None;
+    }
+    let inode = process_listener_inode(pid, expected.bind)?;
+    Some((pid, inode))
 }
 
 #[cfg(unix)]
@@ -1590,54 +1985,109 @@ fn active_user_service_pid() -> Option<u32> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn verify_process_environ_and_bind(
-    pid: u32,
-    expected_data_dir: Option<&str>,
-    expected_token_file: Option<&str>,
-    fallback_bind: SocketAddr,
-) -> Option<SocketAddr> {
-    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let mut proc_data: Option<&[u8]> = None;
-    let mut proc_token_file: Option<&[u8]> = None;
+#[cfg(any(target_os = "linux", test))]
+fn normalize_absolute_no_parent(raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    if !path.is_absolute() || validate_path_chars(path).is_err() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.parent().is_none() || normalized.file_name().is_none() {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn verify_proc_environ_bytes(bytes: &[u8], expected: &ExpectedServiceConfig) -> bool {
+    let mut proc_data: Option<&str> = None;
+    let mut proc_state_dir: Option<&str> = None;
     let mut proc_bind: Option<&str> = None;
+    let mut proc_token_file: Option<&str> = None;
+    let mut proc_token: Option<&[u8]> = None;
 
     for entry in bytes.split(|b| *b == 0) {
         if let Some(v) = entry.strip_prefix(b"BARKUP_DATA=") {
-            proc_data = Some(v);
-        } else if let Some(v) = entry.strip_prefix(b"BARKUP_TOKEN_FILE=") {
-            proc_token_file = Some(v);
+            proc_data = std::str::from_utf8(v).ok();
+        } else if let Some(v) = entry.strip_prefix(b"BARKUP_STATE_DIR=") {
+            proc_state_dir = std::str::from_utf8(v).ok();
         } else if let Some(v) = entry.strip_prefix(b"BARKUP_BIND=") {
             proc_bind = std::str::from_utf8(v).ok();
+        } else if let Some(v) = entry.strip_prefix(b"BARKUP_TOKEN_FILE=") {
+            proc_token_file = std::str::from_utf8(v).ok();
+        } else if let Some(v) = entry.strip_prefix(b"BARKUP_TOKEN=") {
+            proc_token = Some(v);
         }
     }
 
-    if let Some(expected) = expected_data_dir {
-        if proc_data != Some(expected.as_bytes()) {
-            return None;
-        }
-    }
-    if let Some(expected) = expected_token_file {
-        if proc_token_file != Some(expected.as_bytes()) {
-            return None;
-        }
-    }
-
-    let addr = match proc_bind {
-        Some(raw) => raw.parse::<SocketAddr>().ok()?,
-        None => fallback_bind,
+    let Some(proc_data_path) = proc_data.and_then(normalize_absolute_no_parent) else {
+        return false;
     };
-    (addr.port() > 0).then_some(addr)
+    if proc_data_path != expected.data_dir {
+        return false;
+    }
+
+    let proc_state_path = match proc_state_dir {
+        Some(raw) => match normalize_absolute_no_parent(raw) {
+            Some(p) => p,
+            None => return false,
+        },
+        None => proc_data_path,
+    };
+    if proc_state_path != expected.state_dir {
+        return false;
+    }
+
+    let proc_bind_addr: SocketAddr = match proc_bind {
+        Some(raw) => match raw.parse() {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        },
+        None => match DEFAULT_BIND.parse() {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        },
+    };
+    if proc_bind_addr.port() == 0 || proc_bind_addr != expected.bind {
+        return false;
+    }
+
+    if let Some(expected_tf) = &expected.token_file {
+        let Some(proc_tf) = proc_token_file.and_then(normalize_absolute_no_parent) else {
+            return false;
+        };
+        if proc_tf != *expected_tf {
+            return false;
+        }
+    } else if let Some(expected_tok) = &expected.inline_token {
+        if proc_token_file.is_some() || proc_token != Some(expected_tok.as_bytes()) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn verify_process_environ(pid: u32, expected: &ExpectedServiceConfig) -> bool {
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    verify_proc_environ_bytes(&bytes, expected)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn verify_process_environ_and_bind(
-    _pid: u32,
-    _expected_data_dir: Option<&str>,
-    _expected_token_file: Option<&str>,
-    fallback_bind: SocketAddr,
-) -> Option<SocketAddr> {
-    (fallback_bind.port() > 0).then_some(fallback_bind)
+fn verify_process_environ(_pid: u32, _expected: &ExpectedServiceConfig) -> bool {
+    true
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1989,7 +2439,11 @@ mod tests {
         let data_dir = root.join("data");
         fs::create_dir(&config_dir).unwrap();
         fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(config_dir.join("env"), "BARKUP_DATA=relative/data\n").unwrap();
+        fs::write(
+            config_dir.join("env"),
+            "BARKUP_DATA=relative/data\nBARKUP_TOKEN=validtoken123\n",
+        )
+        .unwrap();
         fs::set_permissions(config_dir.join("env"), fs::Permissions::from_mode(0o600)).unwrap();
 
         let mut args = base_args(config_dir.clone(), data_dir.clone());
@@ -2018,11 +2472,12 @@ mod tests {
         assert!(unit.contains("UMask=0077\n"));
         assert!(unit.contains("NoNewPrivileges=yes\n"));
         assert!(unit.contains("MemoryMax=512M\n"));
-        assert!(unit.contains("TasksMax=64\n"));
+        assert!(!unit.contains("TasksMax="));
         assert!(render_systemd_user_unit("/tmp/bad\nExecStart=/bin/sh", "/etc/env").is_err());
         assert!(render_systemd_user_unit("/usr/bin/cb", "/etc/bad\nenv").is_err());
         assert!(render_systemd_user_unit("/usr/bin/cb", "relative/env").is_err());
         assert!(render_systemd_user_unit("/usr/bin/cb", "/etc/glob*/env").is_err());
+        assert!(render_systemd_user_unit("/usr/bin/cb", "/etc/back\\slash/env").is_err());
     }
 
     #[test]
@@ -2048,5 +2503,358 @@ mod tests {
         assert_eq!(f6, "/proc/net/tcp6");
         assert_eq!(s6.len(), 32 + 1 + 4);
         assert!(s6.ends_with(":46A2"));
+    }
+
+    #[test]
+    fn init_walks_every_ancestor_for_symlinks_writable_dirs_and_external_token() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = unique_temp_dir("ancestor-walk");
+
+        // 1. Symlink higher up in the ancestor chain (with a real directory below it) MUST fail.
+        let real_dir = root.join("real");
+        let real_sub = real_dir.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_dir = root.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let args = base_args(link_dir.join("sub").join("config"), root.join("data1"));
+        assert!(run_sync(&args).is_err());
+        assert!(!real_sub.join("config").exists());
+
+        // 2. Non-sticky world-writable ancestor higher up (with a 0755 dir below it) MUST fail.
+        let writable = root.join("writable");
+        let safe_sub = writable.join("safe-sub");
+        fs::create_dir_all(&safe_sub).unwrap();
+        fs::set_permissions(&safe_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+        let args = base_args(safe_sub.join("config"), root.join("data2"));
+        assert!(run_sync(&args).is_err());
+        assert!(!safe_sub.join("config").exists());
+
+        // 3. External BARKUP_TOKEN_FILE under a higher-up symlink or writable ancestor MUST fail.
+        let tok_via_link = link_dir.join("sub").join("ext-token");
+        fs::write(real_sub.join("ext-token"), "validtoken123\n").unwrap();
+        fs::set_permissions(
+            real_sub.join("ext-token"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(verify_external_token_file(&tok_via_link).is_err());
+
+        let tok_via_writable = safe_sub.join("ext-token");
+        fs::write(&tok_via_writable, "validtoken123\n").unwrap();
+        fs::set_permissions(&tok_via_writable, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_external_token_file(&tok_via_writable).is_err());
+
+        // Restore writable perms before cleanup / further checks.
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 4. Default path resolution rejects a user-owned symlink in XDG_CONFIG_HOME.
+        {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let old_xdg = env::var_os("XDG_CONFIG_HOME");
+            env::set_var("XDG_CONFIG_HOME", link_dir.join("sub"));
+            assert!(default_config_dir().is_err());
+            match old_xdg {
+                Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+                None => env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+
+        // 5. On hosts where /home is a root-owned symlink inside root-owned non-writable /,
+        // canonicalize_root_symlink_prefix resolves it to a symlink-free path accepted by
+        // open_safe_dir_from_root.
+        if let (Ok(root_meta), Ok(home_lmeta)) = (fs::metadata("/"), fs::symlink_metadata("/home"))
+        {
+            if is_root_non_writable_dir(&root_meta)
+                && home_lmeta.file_type().is_symlink()
+                && home_lmeta.uid() == 0
+            {
+                let candidate = PathBuf::from("/home/nonexistent-collie-barkup-check/config");
+                let resolved = canonicalize_root_symlink_prefix(&candidate).unwrap();
+                assert!(!resolved.starts_with("/home/"));
+                let existing_prefix = resolved.parent().unwrap().parent().unwrap();
+                assert!(open_safe_dir_from_root(existing_prefix).is_ok());
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn existing_env_requires_data_and_token_and_validates_consistently() {
+        let root = unique_temp_dir("env-validation");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        fs::create_dir(&config_dir).unwrap();
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let env_path = config_dir.join("env");
+
+        let write_env = |body: &str| {
+            fs::write(&env_path, body).unwrap();
+            fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // Comment-only 0600 env file MUST fail.
+        write_env("# comment only\n");
+        assert!(run_sync(&base_args(config_dir.clone(), data_dir.clone())).is_err());
+
+        // Missing token var MUST fail.
+        write_env(&format!("BARKUP_DATA={}\n", data_dir.display()));
+        assert!(run_sync(&base_args(config_dir.clone(), data_dir.clone())).is_err());
+
+        // Missing BARKUP_DATA MUST fail.
+        write_env("BARKUP_TOKEN=validtoken123\n");
+        assert!(run_sync(&base_args(config_dir.clone(), data_dir.clone())).is_err());
+
+        // Invalid inline BARKUP_TOKEN (whitespace) MUST fail.
+        write_env(&format!(
+            "BARKUP_DATA={}\nBARKUP_TOKEN=\"bad token\"\n",
+            data_dir.display()
+        ));
+        assert!(run_sync(&base_args(config_dir.clone(), data_dir.clone())).is_err());
+
+        // Valid BARKUP_DATA + inline BARKUP_TOKEN succeeds.
+        write_env(&format!(
+            "BARKUP_DATA={}\nBARKUP_TOKEN=validtoken123\n",
+            data_dir.display()
+        ));
+        let ok = run_sync(&base_args(config_dir.clone(), data_dir.clone())).unwrap();
+        assert_eq!(ok["data_dir"], json!(data_dir.to_str().unwrap()));
+        assert_eq!(ok["token_file"], Value::Null);
+
+        // adopt_existing_env rejects unsafe external token file consistently.
+        let ext_token = root.join("bad-mode-token");
+        fs::write(&ext_token, "validtoken123\n").unwrap();
+        fs::set_permissions(&ext_token, fs::Permissions::from_mode(0o644)).unwrap();
+        write_env(&format!(
+            "BARKUP_DATA={}\nBARKUP_TOKEN_FILE={}\n",
+            data_dir.display(),
+            ext_token.display()
+        ));
+        let config_fd = open_safe_dir_from_root(&config_dir).unwrap();
+        let mut created = Vec::new();
+        let mut kept = Vec::new();
+        assert!(adopt_existing_env(
+            &config_dir,
+            &config_fd,
+            &config_dir.join("token"),
+            &env_path,
+            false,
+            None,
+            &mut created,
+            &mut kept,
+        )
+        .is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verify_proc_environ_rejects_mismatched_bind_state_dir_data_and_token() {
+        let expected_default_state = ExpectedServiceConfig {
+            data_dir: PathBuf::from("/var/lib/barkup/data"),
+            state_dir: PathBuf::from("/var/lib/barkup/data"),
+            bind: "127.0.0.1:18082".parse().unwrap(),
+            token_file: Some(PathBuf::from("/etc/barkup/token")),
+            inline_token: None,
+        };
+
+        // Exact match with implicit default BARKUP_STATE_DIR and BARKUP_BIND.
+        let matching = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_TOKEN_FILE=/etc/barkup/token\0";
+        assert!(verify_proc_environ_bytes(matching, &expected_default_state));
+
+        // Live BARKUP_BIND differs from validated config -> MUST fail.
+        let wrong_bind = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_BIND=127.0.0.1:19999\0BARKUP_TOKEN_FILE=/etc/barkup/token\0";
+        assert!(!verify_proc_environ_bytes(
+            wrong_bind,
+            &expected_default_state
+        ));
+
+        // Validated config has custom BARKUP_BIND, live omits it (defaults to 18082) -> MUST fail.
+        let mut expected_custom_bind = expected_default_state.clone();
+        expected_custom_bind.bind = "127.0.0.1:19090".parse().unwrap();
+        assert!(!verify_proc_environ_bytes(matching, &expected_custom_bind));
+
+        // Live sets a different BARKUP_STATE_DIR when validated defaults state_dir to data_dir -> MUST fail.
+        let wrong_state = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_STATE_DIR=/var/lib/barkup/other-state\0BARKUP_BIND=127.0.0.1:18082\0BARKUP_TOKEN_FILE=/etc/barkup/token\0";
+        assert!(!verify_proc_environ_bytes(
+            wrong_state,
+            &expected_default_state
+        ));
+
+        // Validated config sets distinct BARKUP_STATE_DIR, live omits it -> MUST fail.
+        let mut expected_distinct_state = expected_default_state.clone();
+        expected_distinct_state.state_dir = PathBuf::from("/var/lib/barkup/state");
+        assert!(!verify_proc_environ_bytes(
+            matching,
+            &expected_distinct_state
+        ));
+
+        // Matching distinct BARKUP_STATE_DIR -> passes.
+        let matching_distinct = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_STATE_DIR=/var/lib/barkup/state\0BARKUP_BIND=127.0.0.1:18082\0BARKUP_TOKEN_FILE=/etc/barkup/token\0";
+        assert!(verify_proc_environ_bytes(
+            matching_distinct,
+            &expected_distinct_state
+        ));
+
+        // Inline BARKUP_TOKEN matches only when BARKUP_TOKEN_FILE is absent.
+        let expected_inline = ExpectedServiceConfig {
+            data_dir: PathBuf::from("/var/lib/barkup/data"),
+            state_dir: PathBuf::from("/var/lib/barkup/data"),
+            bind: "127.0.0.1:18082".parse().unwrap(),
+            token_file: None,
+            inline_token: Some("secret123".to_string()),
+        };
+        let matching_inline = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_TOKEN=secret123\0";
+        assert!(verify_proc_environ_bytes(matching_inline, &expected_inline));
+        let shadowed_inline = b"BARKUP_DATA=/var/lib/barkup/data\0BARKUP_TOKEN=secret123\0BARKUP_TOKEN_FILE=/etc/barkup/token\0";
+        assert!(!verify_proc_environ_bytes(
+            shadowed_inline,
+            &expected_inline
+        ));
+    }
+
+    #[test]
+    fn enable_starts_verifies_readiness_before_enabling_and_rolls_back_only_own_start() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("systemd-order");
+        let bin_dir = root.join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let log_file = root.join("systemctl.log");
+        let active_flag = root.join("is_active");
+        let enabled_flag = root.join("is_enabled");
+
+        let fake_systemctl = bin_dir.join("systemctl");
+        fs::write(
+            &fake_systemctl,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 case \"$2\" in\n\
+                   is-active) [ -f \"{}\" ] ;;\n\
+                   is-enabled) if [ -f \"{}\" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n\
+                   *) exit 0 ;;\n\
+                 esac\n",
+                log_file.display(),
+                active_flag.display(),
+                enabled_flag.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = env::var_os("PATH");
+        let mut new_path = std::ffi::OsString::from(&bin_dir);
+        if let Some(ref existing) = old_path {
+            new_path.push(":");
+            new_path.push(existing);
+        }
+        env::set_var("PATH", &new_path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let expected = ExpectedServiceConfig {
+            data_dir: PathBuf::from("/var/lib/barkup/data"),
+            state_dir: PathBuf::from("/var/lib/barkup/data"),
+            bind: "127.0.0.1:19123".parse().unwrap(),
+            token_file: Some(PathBuf::from("/etc/barkup/token")),
+            inline_token: None,
+        };
+
+        // Case 1: Inactive + disabled, readiness fails -> starts, stops on failure, never enables.
+        let _ = fs::remove_file(&log_file);
+        let _ = fs::remove_file(&active_flag);
+        let _ = fs::remove_file(&enabled_flag);
+        let res = rt.block_on(enable_and_verify_systemd_user_with(
+            &expected,
+            1,
+            std::time::Duration::from_millis(1),
+            |_| None,
+            |_| Ok(()),
+        ));
+        assert!(res.is_err());
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "--user daemon-reload",
+                "--user is-active --quiet collie-barkup.service",
+                "--user is-enabled collie-barkup.service",
+                "--user start collie-barkup.service",
+                "--user stop collie-barkup.service",
+            ]
+        );
+
+        // Case 2: Preexisting active + disabled, readiness fails (e.g. live env mismatch) ->
+        // preserves active state (no start, no stop, no enable).
+        let _ = fs::remove_file(&log_file);
+        fs::write(&active_flag, "1").unwrap();
+        let res = rt.block_on(enable_and_verify_systemd_user_with(
+            &expected,
+            1,
+            std::time::Duration::from_millis(1),
+            |_| None,
+            |_| Ok(()),
+        ));
+        assert!(res.is_err());
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "--user daemon-reload",
+                "--user is-active --quiet collie-barkup.service",
+                "--user is-enabled collie-barkup.service",
+            ]
+        );
+
+        // Case 3: Inactive + disabled, readiness passes -> starts, probes expected bind, then enables.
+        let _ = fs::remove_file(&log_file);
+        let _ = fs::remove_file(&active_flag);
+        let res = rt.block_on(enable_and_verify_systemd_user_with(
+            &expected,
+            1,
+            std::time::Duration::from_millis(1),
+            |_| Some((4242, "12345".to_string())),
+            |addr| {
+                if addr == "127.0.0.1:19123".parse::<SocketAddr>().unwrap() {
+                    Ok(())
+                } else {
+                    Err("wrong probe addr".to_string())
+                }
+            },
+        ));
+        assert!(res.is_ok());
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "--user daemon-reload",
+                "--user is-active --quiet collie-barkup.service",
+                "--user is-enabled collie-barkup.service",
+                "--user start collie-barkup.service",
+                "--user enable collie-barkup.service",
+            ]
+        );
+
+        match old_path {
+            Some(v) => env::set_var("PATH", v),
+            None => env::remove_var("PATH"),
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

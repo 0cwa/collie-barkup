@@ -15,7 +15,7 @@ docker run --rm -v barkup-data:/data IMAGE pair create --url https://backup.exam
 docker run --rm -v barkup-data:/data --mount type=bind,src=/path/to/token,dst=/run/secrets/barkup-token,readonly -e BARKUP_TOKEN_FILE=/run/secrets/barkup-token -p 8082:8082 IMAGE serve
 ```
 
-Set `BARKUP_DATA` for archive storage and optionally `BARKUP_STATE_DIR` for private pairing and device state. Pairing creation requires `--url` or `BARKUP_URL`; there is no loopback URL fallback. `devices list` shows the device label and active/revoked state, and `devices revoke <id>` revokes a device. `healthcheck` performs a short TCP check against the configured listener.
+Set `BARKUP_DATA` for archive storage and optionally `BARKUP_STATE_DIR` for private pairing and device state. Pairing creation requires `--url` or `BARKUP_URL`; there is no loopback URL fallback. `devices list` shows the device label and active/revoked state, and `devices revoke <id>` revokes a device. `healthcheck` probes `GET /health` on the configured listener and verifies HTTP `200` with `{"ready":true}`.
 
 The service stages snapshot members, streams restores and supports resumable chunks for media and large snapshot members. Run `cargo test --locked --all-targets`, `python3 conformance/check.py`, and `BARKUP_BIN=target/debug/collie-barkup bash conformance/run.sh` for local verification.
 
