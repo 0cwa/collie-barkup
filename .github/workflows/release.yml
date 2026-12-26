@@ -22,7 +22,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 tools/release/check-tag.py "$TAG"
+          fetch-depth: 0
+      - name: Require a release commit on main
+        run: |
+          set -euo pipefail
+          python3 tools/release/check-tag.py "$TAG"
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          test "$commit" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
       - run: python3 tools/image/check-pins.py
 
   build:
@@ -35,19 +42,23 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      index_sha256: ${{ steps.publish.outputs.index_sha256 }}
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: native-*
           merge-multiple: true
+          digest-mismatch: error
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
         with:
           version: v0.38.2
           driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
       - name: Publish the tested images and verify both platform digests
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -81,6 +92,7 @@ jobs:
           jq -e --arg amd "${digests[amd64]}" --arg arm "${digests[arm64]}" '
             [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
             [["linux","amd64",$amd], ["linux","arm64",$arm]]' index.json
+          echo "index_sha256=$(sha256sum index.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
   release:
     needs: manifest
@@ -89,10 +101,25 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: native-*
           merge-multiple: true
+          digest-mismatch: error
+      - name: Require anonymous access to the verified image index
+        env:
+          EXPECTED: ${{ needs.manifest.outputs.index_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
+          repo=${IMAGE#ghcr.io/}
+          token=$(env -i curl -qfsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" |
+            jq -er '.token | strings | select(length > 0)')
+          printf 'Authorization: Bearer %s\n' "$token" |
+            env -i curl -qfsS -H @- \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              "https://ghcr.io/v2/$repo/manifests/$TAG" -o public-index.json
+          echo "$EXPECTED  public-index.json" | sha256sum -c -
       - name: Verify the tag and checksums and create the release
         env:
           GH_TOKEN: ${{ github.token }}

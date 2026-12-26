@@ -76,4 +76,4 @@ jobs:
             assets/
             image-${{ matrix.arch }}.tar
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 30
