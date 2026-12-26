@@ -1,0 +1,29 @@
+[Unit]
+Description=Collie Barkup backup service
+
+[Container]
+# Substitute the local image reference before installing this unit.
+Image=@IMAGE@
+Pull=never
+ContainerName=collie-barkup
+User=65532
+Group=65532
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PublishPort=127.0.0.1:18082:8082
+Volume=collie-barkup.volume:/data:Z
+Secret=barkup-token,uid=65532,gid=65532,mode=0400
+Environment=BARKUP_TOKEN_FILE=/run/secrets/barkup-token
+HealthCmd=["/collie-barkup","healthcheck"]
+HealthInterval=30s
+HealthTimeout=3s
+HealthStartPeriod=5s
+HealthRetries=3
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

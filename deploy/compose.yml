@@ -1,0 +1,26 @@
+name: collie-barkup
+services:
+  barkup:
+    image: ${IMAGE:?Set IMAGE to a locally built Barkup image}
+    pull_policy: never
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18082:8082"
+    environment:
+      BARKUP_TOKEN_FILE: /run/secrets/barkup-token
+    volumes:
+      - data:/data
+      - "${HOME:?Set HOME}/.config/barkup-compose/token:/run/secrets/barkup-token:ro,Z"
+    healthcheck:
+      test: ["CMD", "/collie-barkup", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  data:

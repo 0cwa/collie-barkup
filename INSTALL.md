@@ -1,6 +1,6 @@
 # Install Collie Barkup
 
-Use this guide to install Collie Barkup as a standalone binary and system-wide systemd service. For container builds, see [README.md](README.md).
+Use this guide to install Collie Barkup as a standalone binary and system-wide systemd service. For [Docker Compose, rootless Podman Quadlet and HTTPS proxies](deploy/README.md), use the container guide.
 
 ## Install the binary with a dedicated user
 
@@ -177,13 +177,4 @@ Protect `.phone-identity.json` in `BARKUP_STATE_DIR` along with `.devices.json`;
 
 Keep `BARKUP_BIND=127.0.0.1:18082` bound to loopback and terminate TLS at a reverse proxy (for example, Nginx or Caddy) when serving clients over HTTPS.
 
-Disable request buffering and raise the maximum request body size above the service's 34 MiB per-request limit (chunked uploads send up to 32 MiB per `PATCH`) so large backups stream without failing or timing out. For Nginx:
-
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:18082;
-    proxy_request_buffering off;
-    client_max_body_size 35m;
-    proxy_set_header Host $host;
-}
-```
+Use the [Caddy or nginx examples](deploy/README.md#https-and-pairing) to stream requests up to 34 MiB and keep health probes private.
