@@ -8,12 +8,8 @@ See the [install guide](INSTALL.md), [Compose, Quadlet and reverse proxy guide](
 
 ## Build and run
 
-Build with `cargo build --locked --release`. Prebuilt 0cwa GHCR images are not published yet. Build a local image with `docker build -f Containerfile -t collie-barkup .`; replace `IMAGE` below with `collie-barkup`. The image runs `serve` by default and also accepts CLI subcommands:
-
-```sh
-docker run --rm -v barkup-data:/data IMAGE pair create --url https://backup.example
-docker run --rm -v barkup-data:/data --mount type=bind,src=/path/to/token,dst=/run/secrets/barkup-token,readonly -e BARKUP_TOKEN_FILE=/run/secrets/barkup-token -p 127.0.0.1:18082:8082 IMAGE serve
-```
+Build with `cargo build --locked --release`. Prebuilt 0cwa GHCR images are not published yet. Build a local image with `docker build -f Containerfile -t collie-barkup .`.
+Follow the deployment guide to [start the service](deploy/README.md) and [pair inside the running container](deploy/README.md#https-and-pairing) so the offer stays out of container logs.
 
 Set `BARKUP_DATA` for archive storage and optionally `BARKUP_STATE_DIR` for private pairing and device state. Pairing creation requires `--url` or `BARKUP_URL`; there is no loopback URL fallback. `devices list` shows the device label and active/revoked state, and `devices revoke <id>` revokes a device. `healthcheck` probes `GET /health` on the configured listener and verifies HTTP `200` with `{"ready":true}`.
 
@@ -41,7 +37,7 @@ container logs:
 
 ```sh
 docker run -d --name barkup --network host -v barkup-data:/data \
-  -e BARKUP_BIND=127.0.0.1:18082 -e BARKUP_PHONE_PORT=18083 IMAGE
+  -e BARKUP_BIND=127.0.0.1:18082 -e BARKUP_PHONE_PORT=18083 collie-barkup
 docker exec -it barkup /collie-barkup pair create --phone --qr
 docker exec barkup /collie-barkup devices list
 docker exec barkup /collie-barkup devices revoke ID

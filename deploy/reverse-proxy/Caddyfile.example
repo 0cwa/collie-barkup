@@ -1,3 +1,5 @@
+# Use a supported Caddy release >= 2.5.0 with credential redaction enabled.
+# Older versions can log Authorization headers on handled upstream errors.
 backup.example.com {
 	handle_errors {
 		respond "{err.status_code}" {err.status_code}

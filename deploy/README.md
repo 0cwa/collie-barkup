@@ -6,7 +6,7 @@ Both run as 65532:65532 with a read-only root filesystem, no capabilities and no
 
 ## Docker Compose
 
-Use a local rootful Docker Engine with default UID mapping and the Docker Compose plugin. Require [Engine 28.0.0 or newer for loopback isolation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports), or [28.3.3 or newer with firewalld](https://docs.docker.com/engine/release-notes/28/#2833) to keep that isolation after a firewall reload. Use a current plugin (see [Compose 2.39.1 bind handling](https://github.com/docker/compose/blob/v2.39.1/pkg/compose/create.go)). For rootless operation use Quadlet below.
+Use a local rootful Docker Engine with default UID mapping and the Docker Compose plugin. Require [Engine 28.0.0 or newer for loopback isolation](https://docs.docker.com/engine/network/port-publishing/#publishing-ports), or [28.3.3 or newer with firewalld](https://docs.docker.com/engine/release-notes/28/#2833) to keep that isolation after a firewall reload. Use a supported Compose plugin **2.3.0 or newer** for the [project name](https://github.com/compose-spec/compose-go/blob/v1.1.0/schema/compose-spec.json), [`ro,Z` bind options](https://github.com/docker/compose/blob/v2.3.0/pkg/compose/create.go) and [`up --wait`](https://github.com/docker/compose/blob/v2.3.0/cmd/compose/up.go). For rootless operation use Quadlet below.
 
 Build locally and provision the static bearer token **once**. The private parent directory belongs to you. Only the dedicated file is relabeled for SELinux and mounted read-only. File bind mounts retain host ownership, so a mode 0400 file owned by your login would be unreadable by Barkup.
 
@@ -29,7 +29,7 @@ The second `mkdir` deliberately fails if the directory exists. Resolve any provi
 
 ```sh
 docker compose -f deploy/compose.yml config -q
-docker compose -f deploy/compose.yml up -d
+docker compose -f deploy/compose.yml up -d --wait
 docker compose -f deploy/compose.yml ps
 docker compose -f deploy/compose.yml exec barkup /collie-barkup healthcheck
 ```
@@ -58,9 +58,11 @@ Render the image reference before installing the units. Quadlet does not perform
   sed "s|@IMAGE@|${IMAGE:?Set IMAGE first}|g" deploy/quadlet/collie-barkup.container > "$units/collie-barkup.container"
   systemctl --user daemon-reload
   systemctl --user restart collie-barkup.service
+  timeout 120s sh -c 'until podman healthcheck run collie-barkup; do sleep 2; done'
 )
-podman healthcheck run collie-barkup
 ```
+
+Opening existing data can take time. If Barkup is still unhealthy after two minutes, `timeout` exits with status 124. Check the service before continuing.
 
 The generated service starts with your user manager. For startup before login, have the administrator enable lingering for this account.
 
@@ -71,11 +73,13 @@ curl -fsS http://127.0.0.1:18082/health
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18082/v1/files
 ```
 
-Expect `{"ready":true}` and `401`. Back up the entire named volume (`collie-barkup_data` for Compose or `collie-barkup-data` for Podman) with the service stopped. Preserve ownership and permissions, including private device state. Keep the static token private and separate from backups. Avoid `down -v` and volume pruning. After replacing the token, recreate the container with Compose `up -d --force-recreate` or restart the Quadlet service so the new mount is loaded.
+Expect `{"ready":true}` and `401`. Back up the entire named volume (`collie-barkup_data` for Compose or `collie-barkup-data` for Podman) with the service stopped. Preserve ownership and permissions, including private device state. Keep the static token private and separate from backups. Avoid `down -v` and volume pruning. After replacing the token, recreate the container with Compose `up -d --wait --force-recreate` or restart the Quadlet service so the new mount is loaded.
 
 ## HTTPS and pairing
 
-On the same host, adapt [Caddy](reverse-proxy/Caddyfile.example) or [nginx](reverse-proxy/nginx.conf.example). Replace the hostname and, for nginx, supply certificate paths. Validate with `caddy validate --config /etc/caddy/Caddyfile` or `nginx -t` before reloading. Keep access and debug logging disabled, including on any outer proxy. The nginx example also discards virtual-host errors because they can include request URLs.
+On the same host, use a supported release of [Caddy](reverse-proxy/Caddyfile.example) **2.5.0 or newer** or [nginx](reverse-proxy/nginx.conf.example) **1.7.11 or newer**. Earlier Caddy releases can log unredacted `Authorization` headers even on handled upstream errors. Keep [credential redaction](https://github.com/caddyserver/caddy/blob/v2.5.0/modules/caddyhttp/marshalers.go) enabled. nginx needs [`proxy_request_buffering off`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering) for streaming uploads.
+
+Replace the hostname and, for nginx, supply certificate paths. Validate with `caddy validate --config /etc/caddy/Caddyfile` or `nginx -t` before reloading. Keep access and debug logging disabled, including on any outer proxy. The nginx example also discards virtual-host errors because they can include request URLs.
 
 Forward only `/v1/`, including `POST /v1/pair/redeem`. Keep `/health` and token-file probes local. Preserve `Authorization`, `Range`, `Content-Range` and `Upload-Offset` in transit. Allow 34 MiB requests and streaming in both directions. PATCH chunks can be 32 MiB. Check that public `/health` returns 404 and unauthenticated `/v1/files` returns 401.
 
@@ -86,5 +90,7 @@ docker compose -f deploy/compose.yml exec barkup /collie-barkup pair create --ur
 # Or with Quadlet
 podman exec -it collie-barkup /collie-barkup pair create --url https://backup.example.com --qr
 ```
+
+For an isolated account, save the device ID, server URL and backup decryption key in a separately protected recovery copy. To pair a replacement phone, add `--restore-device ID` with the old device ID to the pairing command. The phone still needs the saved key to decrypt the backup. Barkup cannot recover a lost key. See [per-account recovery](../docs/PER-ACCOUNT-DESIGN.md).
 
 See [device management](../INSTALL.md#pair-and-manage-devices) for isolated accounts and revocation.
