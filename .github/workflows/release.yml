@@ -1,0 +1,110 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+  IMAGE: ghcr.io/0cwa/collie-barkup
+
+jobs:
+  verify:
+    if: github.repository == '0cwa/collie-barkup' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 tools/release/check-tag.py "$TAG"
+      - run: python3 tools/image/check-pins.py
+
+  build:
+    needs: verify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: native-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+      - name: Publish the tested images and verify both platform digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          verify_tag() {
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          }
+          verify_tag
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          declare -A digests
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch.tar"
+            local_image="collie-barkup:$arch"
+            test "$(docker inspect --format '{{.Os}}/{{.Architecture}}' "$local_image")" = "linux/$arch"
+            ref="$IMAGE:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "$local_image" "$ref"
+            docker push --platform "linux/$arch" "$ref" | tee push.log
+            digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            digests[$arch]=$digest
+          done
+          target="$IMAGE:$TAG"
+          verify_tag
+          if ! docker buildx imagetools inspect --raw "$target" > index.json 2>inspect.err; then
+            cat inspect.err >&2
+            grep -Fq "$target: not found" inspect.err || grep -Eiq 'manifest unknown|MANIFEST_UNKNOWN' inspect.err
+            docker buildx imagetools create -t "$target" \
+              "$IMAGE@${digests[amd64]}" "$IMAGE@${digests[arm64]}"
+            docker buildx imagetools inspect --raw "$target" > index.json
+          fi
+          jq -e --arg amd "${digests[amd64]}" --arg arm "${digests[arm64]}" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+            [["linux","amd64",$amd], ["linux","arm64",$arm]]' index.json
+
+  release:
+    needs: manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: native-*
+          merge-multiple: true
+      - name: Verify the tag and checksums and create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          files=("collie-barkup-$TAG-linux-amd64.tar.gz" "collie-barkup-$TAG-linux-arm64.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat "${files[0]}.sha256" "${files[1]}.sha256" | cmp - SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          flags=()
+          if [[ $TAG == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "Collie Barkup $TAG" --notes "Static Linux binaries and multi-architecture image $IMAGE:$TAG." \
+            "${flags[@]}" "${files[@]}" SHA256SUMS
