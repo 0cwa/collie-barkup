@@ -44,7 +44,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore},
     task::JoinSet,
-    time::{Instant, Sleep},
+    time::Sleep,
 };
 use tokio_util::io::ReaderStream;
 
@@ -56,7 +56,8 @@ const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_ACTIVE_STAGES: usize = 8;
 const MAX_HTTP_CONNECTIONS: usize = 64;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const HTTP_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn init_layout(root: &FsPath) -> Result<(), std::io::Error> {
     let cap_root = create_cap_dir_path(root)?;
@@ -469,7 +470,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 listener,
                 router,
                 HTTP_HEADER_READ_TIMEOUT,
-                HTTP_STREAM_STALL_TIMEOUT,
+                HTTP_BODY_READ_TIMEOUT,
+                HTTP_WRITE_TIMEOUT,
                 MAX_HTTP_CONNECTIONS,
                 shutdown_signal(),
             )
@@ -479,63 +481,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-struct StallTimeoutStream {
+struct WriteTimeoutStream {
     inner: TcpStream,
     timeout: Duration,
-    sleep: Pin<Box<Sleep>>,
+    write_sleep: Option<Pin<Box<Sleep>>>,
 }
 
-impl StallTimeoutStream {
+impl WriteTimeoutStream {
     fn new(inner: TcpStream, timeout: Duration) -> Self {
         Self {
             inner,
             timeout,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            write_sleep: None,
         }
     }
 
-    fn reset_deadline(&mut self) {
-        self.sleep.as_mut().reset(Instant::now() + self.timeout);
+    fn clear_write_deadline(&mut self) {
+        self.write_sleep = None;
     }
 
-    fn check_timeout(&mut self, cx: &mut Context<'_>) -> Option<std::io::Error> {
-        match self.sleep.as_mut().poll(cx) {
+    fn poll_write_timeout(&mut self, cx: &mut Context<'_>) -> Option<std::io::Error> {
+        let sleep = self
+            .write_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.timeout)));
+        match sleep.as_mut().poll(cx) {
             Poll::Ready(()) => Some(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "connection stalled",
+                "response write timed out",
             )),
             Poll::Pending => None,
         }
     }
 }
 
-impl AsyncRead for StallTimeoutStream {
+impl AsyncRead for WriteTimeoutStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                if buf.filled().len() > before {
-                    self.reset_deadline();
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => {
-                if let Some(err) = self.check_timeout(cx) {
-                    Poll::Ready(Err(err))
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
+        // Never impose a socket-level read idle timer here: hyper polls for
+        // disconnect while handlers run (e.g., hashing a large commit).
+        // Header reads are bounded by hyper's header_read_timeout, and request
+        // body reads are bounded by TimeoutBody.
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for StallTimeoutStream {
+impl AsyncWrite for WriteTimeoutStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -544,13 +537,16 @@ impl AsyncWrite for StallTimeoutStream {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    self.reset_deadline();
+                    self.clear_write_deadline();
                 }
                 Poll::Ready(Ok(n))
             }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Err(err)) => {
+                self.clear_write_deadline();
+                Poll::Ready(Err(err))
+            }
             Poll::Pending => {
-                if let Some(err) = self.check_timeout(cx) {
+                if let Some(err) = self.poll_write_timeout(cx) {
                     Poll::Ready(Err(err))
                 } else {
                     Poll::Pending
@@ -561,39 +557,112 @@ impl AsyncWrite for StallTimeoutStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.clear_write_deadline();
+                Poll::Ready(res)
+            }
             Poll::Pending => {
-                if let Some(err) = self.check_timeout(cx) {
+                if let Some(err) = self.poll_write_timeout(cx) {
                     Poll::Ready(Err(err))
                 } else {
                     Poll::Pending
                 }
             }
-            other => other,
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(res) => {
+                self.clear_write_deadline();
+                Poll::Ready(res)
+            }
             Poll::Pending => {
-                if let Some(err) = self.check_timeout(cx) {
+                if let Some(err) = self.poll_write_timeout(cx) {
                     Poll::Ready(Err(err))
                 } else {
                     Poll::Pending
                 }
             }
-            other => other,
         }
     }
+}
+
+struct TimeoutBody {
+    inner: Body,
+    timeout: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl TimeoutBody {
+    fn new(inner: Body, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: None,
+        }
+    }
+}
+
+impl hyper::body::Body for TimeoutBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                self.sleep = None;
+                Poll::Ready(frame)
+            }
+            Poll::Pending => {
+                let timeout = self.timeout;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(Some(Err(axum::Error::new(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "request body timed out"),
+                    )))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn apply_body_read_timeout(
+    State(timeout): State<Duration>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let req = req.map(|body| Body::new(TimeoutBody::new(body, timeout)));
+    next.run(req).await
 }
 
 async fn serve_http(
     listener: TcpListener,
     router: Router,
     header_read_timeout: Duration,
-    stall_timeout: Duration,
+    body_read_timeout: Duration,
+    write_timeout: Duration,
     max_connections: usize,
     shutdown: impl Future<Output = ()>,
 ) {
+    let router = router.layer(middleware::from_fn_with_state(
+        body_read_timeout,
+        apply_body_read_timeout,
+    ));
     let limit = Arc::new(Semaphore::new(max_connections));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut connections = JoinSet::new();
@@ -621,7 +690,7 @@ async fn serve_http(
         connections.spawn(async move {
             let _permit = permit;
             let _ = stream.set_nodelay(true);
-            let io = TokioIo::new(StallTimeoutStream::new(stream, stall_timeout));
+            let io = TokioIo::new(WriteTimeoutStream::new(stream, write_timeout));
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_read_timeout)
@@ -3938,6 +4007,16 @@ mod tests {
     #[tokio::test]
     async fn real_tcp_http_listener_enforces_header_timeout_stall_timeout_and_connection_cap() {
         let (app, root) = test_app();
+        // Add a slow route that sleeps longer than header, body, and write timeouts
+        // (modeling a large upload commit hashing on disk) to ensure healthy requests
+        // are not canceled once their request body has finished arriving.
+        let app = app.route(
+            "/_test/slow-commit",
+            post(|_body: bytes::Bytes| async {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                StatusCode::CREATED
+            }),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -3945,7 +4024,8 @@ mod tests {
             listener,
             app,
             Duration::from_millis(150),
-            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
             2,
             async move {
                 let _ = shutdown_rx.await;
@@ -3964,7 +4044,52 @@ mod tests {
         assert!(matches!(closed, Ok(0) | Err(_)));
         drop(slow);
 
-        // 2. Connection cap (2) sheds excess connections and recovers once slots free.
+        // 2. Stalled request body is aborted by body_read_timeout without hanging.
+        let mut stalled_body = TcpStream::connect(addr).await.unwrap();
+        stalled_body
+            .write_all(
+                b"POST /v1/uploads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{\"name\":",
+            )
+            .await
+            .unwrap();
+        let mut stalled_resp = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            stalled_body.read_to_end(&mut stalled_resp),
+        )
+        .await
+        .expect("stalled request body was not timed out");
+        let stalled_str = String::from_utf8_lossy(&stalled_resp);
+        assert!(
+            stalled_resp.is_empty() || !stalled_str.starts_with("HTTP/1.1 2"),
+            "stalled body should not succeed: {stalled_str:?}"
+        );
+        drop(stalled_body);
+
+        // 3. A slow handler (450ms > 150ms timeouts) with a complete body succeeds intact.
+        let mut slow_handler = TcpStream::connect(addr).await.unwrap();
+        slow_handler
+            .write_all(
+                b"POST /_test/slow-commit HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+        let mut slow_resp = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            slow_handler.read_to_end(&mut slow_resp),
+        )
+        .await
+        .expect("slow handler request timed out")
+        .unwrap();
+        let slow_str = String::from_utf8_lossy(&slow_resp);
+        assert!(
+            slow_str.starts_with("HTTP/1.1 201"),
+            "expected slow handler to succeed with 201, got: {slow_str:?}"
+        );
+        drop(slow_handler);
+
+        // 4. Connection cap (2) sheds excess connections and recovers once slots free.
         let mut hold1 = TcpStream::connect(addr).await.unwrap();
         let mut hold2 = TcpStream::connect(addr).await.unwrap();
         hold1.write_all(b"GET /health ").await.unwrap();
@@ -3986,23 +4111,20 @@ mod tests {
         drop(hold2);
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // 3. After slots free, a normal request succeeds and idle keep-alive is closed after stall_timeout.
-        let mut idle = TcpStream::connect(addr).await.unwrap();
-        idle.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        // 5. After slots free, a normal request succeeds cleanly.
+        let mut ok_conn = TcpStream::connect(addr).await.unwrap();
+        ok_conn
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
-        let mut reply = vec![0u8; 512];
-        let n = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut reply))
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), ok_conn.read_to_end(&mut reply))
             .await
             .unwrap()
             .unwrap();
-        let reply_str = String::from_utf8_lossy(&reply[..n]);
+        let reply_str = String::from_utf8_lossy(&reply);
         assert!(reply_str.starts_with("HTTP/1.1 200 OK"));
         assert!(reply_str.contains("{\"ready\":true}"));
-        let idle_closed = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut buf))
-            .await
-            .expect("idle keep-alive connection was not closed by stall timeout");
-        assert!(matches!(idle_closed, Ok(0) | Err(_)));
 
         let _ = shutdown_tx.send(());
         tokio::time::timeout(Duration::from_secs(3), server_task)
