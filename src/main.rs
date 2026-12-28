@@ -16,6 +16,10 @@ use cap_fs_ext::OpenOptionsExt;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use clap::{Parser, Subcommand};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use rand::{distr::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,23 +29,34 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, HashSet},
     env,
+    future::Future,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::Mutex,
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, Semaphore},
+    task::JoinSet,
+    time::{Instant, Sleep},
 };
 use tokio_util::io::ReaderStream;
 
 const CHUNK_MAX: u64 = 32 * 1024 * 1024;
 const REQUEST_MAX: usize = 34 * 1024 * 1024;
+const SETTINGS_MAX: usize = 9 * 1024 * 1024;
 const UPLOAD_STATE_RESERVE: u64 = 4096;
 const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_ACTIVE_STAGES: usize = 8;
+const MAX_HTTP_CONNECTIONS: usize = 64;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn init_layout(root: &FsPath) -> Result<(), std::io::Error> {
     let cap_root = create_cap_dir_path(root)?;
@@ -450,12 +465,183 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 phone::start(&app.auth, port, router.clone())?;
             }
             eprintln!("collie-barkup: listening on {addr}");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            serve_http(
+                listener,
+                router,
+                HTTP_HEADER_READ_TIMEOUT,
+                HTTP_STREAM_STALL_TIMEOUT,
+                MAX_HTTP_CONNECTIONS,
+                shutdown_signal(),
+            )
+            .await;
         }
     }
     Ok(())
+}
+
+struct StallTimeoutStream {
+    inner: TcpStream,
+    timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl StallTimeoutStream {
+    fn new(inner: TcpStream, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn reset_deadline(&mut self) {
+        self.sleep.as_mut().reset(Instant::now() + self.timeout);
+    }
+
+    fn check_timeout(&mut self, cx: &mut Context<'_>) -> Option<std::io::Error> {
+        match self.sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection stalled",
+            )),
+            Poll::Pending => None,
+        }
+    }
+}
+
+impl AsyncRead for StallTimeoutStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.reset_deadline();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if let Some(err) = self.check_timeout(cx) {
+                    Poll::Ready(Err(err))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for StallTimeoutStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.reset_deadline();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if let Some(err) = self.check_timeout(cx) {
+                    Poll::Ready(Err(err))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => {
+                if let Some(err) = self.check_timeout(cx) {
+                    Poll::Ready(Err(err))
+                } else {
+                    Poll::Pending
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                if let Some(err) = self.check_timeout(cx) {
+                    Poll::Ready(Err(err))
+                } else {
+                    Poll::Pending
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    header_read_timeout: Duration,
+    stall_timeout: Duration,
+    max_connections: usize,
+    shutdown: impl Future<Output = ()>,
+) {
+    let limit = Arc::new(Semaphore::new(max_connections));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        while connections.try_join_next().is_some() {}
+        let accepted = tokio::select! {
+            _ = &mut shutdown => break,
+            res = listener.accept() => res,
+        };
+        let (stream, _peer) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("collie-barkup: accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let service = TowerToHyperService::new(router.clone());
+        let mut rx = shutdown_rx.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let _ = stream.set_nodelay(true);
+            let io = TokioIo::new(StallTimeoutStream::new(stream, stall_timeout));
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
+                .serve_connection(io, service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = rx.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn).await;
+                }
+            }
+        });
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
 }
 pub(crate) fn probe_addr_for_bind(mut addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
@@ -744,10 +930,16 @@ fn routes(app: App) -> Router {
         .route("/v1/files/prune", post(prune))
         .route("/v1/files/{shard}/{name}", put(file_put).get(file_get))
         .route("/v1/uploads", post(upload_start))
-        .route("/v1/uploads/{id}", patch(upload_patch).head(upload_head))
+        .route(
+            "/v1/uploads/{id}",
+            patch(upload_patch).head(upload_head).delete(upload_abort),
+        )
         .route("/v1/uploads/{id}/commit", post(upload_commit))
         .route("/v1/snapshots", get(snapshots))
-        .route("/v1/snapshots/{ts}", post(snapshot_start))
+        .route(
+            "/v1/snapshots/{ts}",
+            post(snapshot_start).delete(snapshot_abort),
+        )
         .route(
             "/v1/snapshots/{ts}/uploads/{member}",
             post(snapshot_member_upload_start),
@@ -1000,11 +1192,11 @@ async fn snapshot_member_upload_start(
     Path((ts, member)): Path<(String, String)>,
     Json(req): Json<SnapshotMemberUpload>,
 ) -> Response {
-    if !valid_ts(&ts)
-        || !matches!(member.as_str(), "metadata" | "main" | "files")
-        || req.length == 0
-    {
+    if !valid_ts(&ts) || !valid_snapshot_member(&member) || req.length == 0 {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if member == "collie-settings" && req.length > SETTINGS_MAX as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let _g = a.serial.lock().await;
     if rooted_dir(&a.cap_root, &a.root, &stage_path(&a.root, &ts)).is_err() {
@@ -1076,7 +1268,11 @@ async fn read_upload_state(file: fs::File) -> std::io::Result<UploadState> {
 fn decode_upload_state(bytes: &[u8]) -> std::io::Result<UploadState> {
     let state: UploadState = serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
     let target_valid = match &state.snapshot {
-        Some(ts) => valid_ts(ts) && matches!(state.name.as_str(), "metadata" | "main" | "files"),
+        Some(ts) => {
+            valid_ts(ts)
+                && valid_snapshot_member(&state.name)
+                && (state.name != "collie-settings" || state.length <= SETTINGS_MAX as u64)
+        }
         None => valid_filename(&state.name),
     };
     if !target_valid
@@ -1335,6 +1531,96 @@ async fn snapshots(Extension(a): Extension<App>) -> Response {
     v.sort_by(|x, y| y.cmp(x));
     no_store(Json(json!(v)).into_response())
 }
+async fn upload_abort(Extension(a): Extension<App>, Path(id): Path<String>) -> Response {
+    if !valid_id(&id) {
+        return no_store(StatusCode::NOT_FOUND.into_response());
+    }
+    let _g = a.serial.lock().await;
+    let dir = a.root.join(".uploads").join(&id);
+    match rooted_dir(&a.cap_root, &a.root, &dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return no_store(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(_) => return no_store(StatusCode::CONFLICT.into_response()),
+    }
+    if retire_dir(&a, &dir).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    no_store(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn retire_snapshot_uploads(a: &App, ts: &str) -> std::io::Result<usize> {
+    let uploads = a.root.join(".uploads");
+    let uploads_dir = rooted_dir(&a.cap_root, &a.root, &uploads)?;
+    let entries = uploads_dir
+        .entries()?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut retired = 0usize;
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() {
+            return Err(std::io::Error::other("invalid upload directory entry"));
+        }
+        if retired_dir_name(&name) {
+            continue;
+        }
+        if !valid_id(&name) {
+            return Err(std::io::Error::other("invalid upload session directory"));
+        }
+        let path = uploads.join(&name);
+        match rooted_file(&a.cap_root, &a.root, &path.join("state.json")) {
+            Ok(state_file) => {
+                let state = read_upload_state(state_file).await?;
+                if state.snapshot.as_deref() == Some(ts) {
+                    retire_dir(a, &path)?;
+                    retired += 1;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(retired)
+}
+
+async fn snapshot_abort(Extension(a): Extension<App>, Path(ts): Path<String>) -> Response {
+    if !valid_ts(&ts) {
+        return no_store(StatusCode::BAD_REQUEST.into_response());
+    }
+    let _g = a.serial.lock().await;
+    let stage = stage_path(&a.root, &ts);
+    let stage_exists = match rooted_dir(&a.cap_root, &a.root, &stage) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return no_store(StatusCode::CONFLICT.into_response()),
+    };
+    let aborted_uploads = match retire_snapshot_uploads(&a, &ts).await {
+        Ok(count) => count,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if stage_exists {
+        if retire_dir(&a, &stage).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        return no_store(StatusCode::NO_CONTENT.into_response());
+    }
+    if aborted_uploads > 0 {
+        return no_store(StatusCode::NO_CONTENT.into_response());
+    }
+    let target = a
+        .root
+        .join("SignalBackups")
+        .join(format!("signal-backup-{ts}"));
+    match rooted_dir(&a.cap_root, &a.root, &target) {
+        Ok(_) => no_store(StatusCode::CONFLICT.into_response()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            no_store(StatusCode::NOT_FOUND.into_response())
+        }
+        Err(_) => no_store(StatusCode::CONFLICT.into_response()),
+    }
+}
+
 async fn snapshot_start(Extension(a): Extension<App>, Path(ts): Path<String>) -> Response {
     if !valid_ts(&ts) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1350,6 +1636,27 @@ async fn snapshot_start(Extension(a): Extension<App>, Path(ts): Path<String>) ->
         Err(_) => return StatusCode::CONFLICT.into_response(),
     }
     let p = stage_path(&a.root, &ts);
+    match rooted_dir(&a.cap_root, &a.root, &p) {
+        Ok(_) => return StatusCode::CONFLICT.into_response(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    }
+    let active = match live_uploads(&a).await {
+        Ok(active) => active,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if expire_stages(&a, &active).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let Ok(stage_count) = count_active_stages(&a.cap_root, &a.root) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if stage_count >= MAX_ACTIVE_STAGES {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if quota(&a, 0).await.is_err() {
+        return StatusCode::INSUFFICIENT_STORAGE.into_response();
+    }
     if cap_create_dir(&a.cap_root, &a.root, &p).is_err() {
         return StatusCode::CONFLICT.into_response();
     }
@@ -1360,11 +1667,16 @@ async fn snapshot_member(
     Path((ts, member)): Path<(String, String)>,
     body: bytes::Bytes,
 ) -> Response {
-    if !valid_ts(&ts)
-        || !matches!(member.as_str(), "metadata" | "main" | "files")
-        || body.len() > REQUEST_MAX
-    {
+    if !valid_ts(&ts) || !valid_snapshot_member(&member) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let member_limit = if member == "collie-settings" {
+        SETTINGS_MAX
+    } else {
+        REQUEST_MAX
+    };
+    if body.len() > member_limit {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     if member == "files" && validate_manifest(&body).is_err() {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
@@ -1397,7 +1709,7 @@ async fn snapshot_get(
     Path((ts, member)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if !valid_ts(&ts) || !matches!(member.as_str(), "metadata" | "main" | "files") {
+    if !valid_ts(&ts) || !valid_snapshot_member(&member) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let p = a
@@ -1470,6 +1782,16 @@ async fn validate_snapshot_members(a: &App, dir: &FsPath) -> Result<(), ()> {
         {
             return Err(());
         }
+    }
+    match rooted_file(&a.cap_root, &a.root, &dir.join("collie-settings")) {
+        Ok(file) => {
+            let meta = file.metadata().await.map_err(|_| ())?;
+            if !meta.is_file() || meta.len() > SETTINGS_MAX as u64 {
+                return Err(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(()),
     }
     validate_manifest_file(
         &a.cap_root,
@@ -2314,34 +2636,30 @@ fn remove_temporary_writes(dir: &CapDir) -> Result<(), std::io::Error> {
     }
     Ok(())
 }
+fn valid_snapshot_member(member: &str) -> bool {
+    matches!(member, "metadata" | "main" | "files" | "collie-settings")
+}
 fn stage_path(root: &FsPath, ts: &str) -> PathBuf {
     root.join("SignalBackups")
         .join(format!("signal-backup-{ts}-tmp"))
 }
-fn has_active_stages(root: &CapDir, root_path: &FsPath) -> bool {
-    let Ok(dir) = rooted_dir(root, root_path, &root_path.join("SignalBackups")) else {
-        return true;
-    };
-    let Ok(entries) = dir.entries() else {
-        return true;
-    };
-    for entry in entries {
-        let Ok(e) = entry else {
-            return true;
-        };
-        let name = e.file_name().to_string_lossy().into_owned();
-        if e.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
-            return true;
+fn count_active_stages(root: &CapDir, root_path: &FsPath) -> std::io::Result<usize> {
+    let dir = rooted_dir(root, root_path, &root_path.join("SignalBackups"))?;
+    let mut count = 0usize;
+    for entry in dir.entries()? {
+        let e = entry?;
+        if e.file_type()?.is_symlink() {
+            return Err(std::io::Error::other("symlink snapshot entry rejected"));
         }
-        if name
-            .strip_prefix("signal-backup-")
-            .and_then(|n| n.strip_suffix("-tmp"))
-            .is_some_and(valid_ts)
-        {
-            return true;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if stage_timestamp(&name).is_some() {
+            count += 1;
         }
     }
-    false
+    Ok(count)
+}
+fn has_active_stages(root: &CapDir, root_path: &FsPath) -> bool {
+    count_active_stages(root, root_path).map_or(true, |count| count > 0)
 }
 fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, ()> {
     let mut v = 0u64;
@@ -3271,5 +3589,738 @@ mod tests {
 
         let garbage_addr = serve_once(b"NOT HTTP\r\n");
         assert!(probe_health(garbage_addr).is_err());
+    }
+
+    #[tokio::test]
+    async fn optional_collie_settings_member_upload_finalize_download_and_bounds() {
+        let (app, root) = test_app();
+
+        // Snapshot with optional collie-settings via PUT and resumable upload.
+        let ts_put = "2026-12-01-01-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_put}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for (member, bytes) in [
+            ("metadata", b"meta".to_vec()),
+            ("main", b"main".to_vec()),
+            ("files", vec![]),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/v1/snapshots/{ts_put}/{member}"),
+                    Some("secret"),
+                    bytes
+                )
+                .await
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+
+        // Invalid member names fail closed across PUT, resumable upload start, and GET.
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/snapshots/{ts_put}/other"),
+                Some("secret"),
+                b"x".to_vec()
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_put}/uploads/other"),
+                Some("secret"),
+                serde_json::to_vec(&json!({"length": 1})).unwrap(),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("/v1/snapshots/{ts_put}/other"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Oversized collie-settings is rejected on both PUT and resumable upload start.
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/snapshots/{ts_put}/collie-settings"),
+                Some("secret"),
+                vec![0x5a; SETTINGS_MAX + 1]
+            )
+            .await
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_put}/uploads/collie-settings"),
+                Some("secret"),
+                serde_json::to_vec(&json!({"length": SETTINGS_MAX + 1})).unwrap(),
+            )
+            .await
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let settings_bytes = b"CSET\x01encrypted-settings-payload".to_vec();
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/snapshots/{ts_put}/collie-settings"),
+                Some("secret"),
+                settings_bytes.clone()
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_put}/finalize"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let downloaded = call(
+            &app,
+            "GET",
+            &format!("/v1/snapshots/{ts_put}/collie-settings"),
+            Some("secret"),
+            vec![],
+        )
+        .await;
+        assert_eq!(downloaded.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(downloaded.into_body(), usize::MAX).await.unwrap(),
+            settings_bytes
+        );
+
+        // Resumable upload path for collie-settings also commits and downloads cleanly.
+        let ts_resumable = "2026-12-01-02-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_resumable}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for (member, bytes) in [
+            ("metadata", b"meta2".to_vec()),
+            ("main", b"main2".to_vec()),
+            ("files", vec![]),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/v1/snapshots/{ts_resumable}/{member}"),
+                    Some("secret"),
+                    bytes
+                )
+                .await
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        let start = call(
+            &app,
+            "POST",
+            &format!("/v1/snapshots/{ts_resumable}/uploads/collie-settings"),
+            Some("secret"),
+            serde_json::to_vec(&json!({"length": settings_bytes.len()})).unwrap(),
+        )
+        .await;
+        assert_eq!(start.status(), StatusCode::CREATED);
+        let start: Value =
+            serde_json::from_slice(&to_bytes(start.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let upload_id = start["id"].as_str().unwrap();
+        let patch_req = Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/uploads/{upload_id}"))
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .header("upload-offset", "0")
+            .body(Body::from(settings_bytes.clone()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(patch_req).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/uploads/{upload_id}/commit"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_resumable}/finalize"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let downloaded = call(
+            &app,
+            "GET",
+            &format!("/v1/snapshots/{ts_resumable}/collie-settings"),
+            Some("secret"),
+            vec![],
+        )
+        .await;
+        assert_eq!(downloaded.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(downloaded.into_body(), usize::MAX).await.unwrap(),
+            settings_bytes
+        );
+
+        // Snapshots without collie-settings stay valid, finalize cleanly, and return 404 for collie-settings.
+        let ts_without = "2026-12-01-03-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_without}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for (member, bytes) in [
+            ("metadata", b"meta3".to_vec()),
+            ("main", b"main3".to_vec()),
+            ("files", vec![]),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/v1/snapshots/{ts_without}/{member}"),
+                    Some("secret"),
+                    bytes
+                )
+                .await
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_without}/finalize"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("/v1/snapshots/{ts_without}/collie-settings"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Even if an oversized collie-settings file exists on disk in staging, finalize rejects it.
+        let ts_oversized_stage = "2026-12-01-04-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_oversized_stage}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for (member, bytes) in [
+            ("metadata", b"meta4".to_vec()),
+            ("main", b"main4".to_vec()),
+            ("files", vec![]),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/v1/snapshots/{ts_oversized_stage}/{member}"),
+                    Some("secret"),
+                    bytes
+                )
+                .await
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        std::fs::write(
+            stage_path(&root, ts_oversized_stage).join("collie-settings"),
+            vec![0xaa; SETTINGS_MAX + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{ts_oversized_stage}/finalize"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_tcp_http_listener_enforces_header_timeout_stall_timeout_and_connection_cap() {
+        let (app, root) = test_app();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_http(
+            listener,
+            app,
+            Duration::from_millis(150),
+            Duration::from_millis(300),
+            2,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        // 1. Slowloris partial headers must be closed by header_read_timeout without blocking new requests.
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf))
+            .await
+            .expect("slowloris connection was not closed in time");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        drop(slow);
+
+        // 2. Connection cap (2) sheds excess connections and recovers once slots free.
+        let mut hold1 = TcpStream::connect(addr).await.unwrap();
+        let mut hold2 = TcpStream::connect(addr).await.unwrap();
+        hold1.write_all(b"GET /health ").await.unwrap();
+        hold2.write_all(b"GET /health ").await.unwrap();
+        // Give accept loop a moment to acquire both semaphore permits.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut excess = TcpStream::connect(addr).await.unwrap();
+        excess
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut excess_resp = Vec::new();
+        let excess_res =
+            tokio::time::timeout(Duration::from_secs(2), excess.read_to_end(&mut excess_resp))
+                .await
+                .expect("excess connection did not close");
+        assert!(matches!(excess_res, Ok(0) | Err(_)) && excess_resp.is_empty());
+        drop(hold1);
+        drop(hold2);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 3. After slots free, a normal request succeeds and idle keep-alive is closed after stall_timeout.
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply_str = String::from_utf8_lossy(&reply[..n]);
+        assert!(reply_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(reply_str.contains("{\"ready\":true}"));
+        let idle_closed = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut buf))
+            .await
+            .expect("idle keep-alive connection was not closed by stall timeout");
+        assert!(matches!(idle_closed, Ok(0) | Err(_)));
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_start_enforces_concurrent_staging_cap_and_quota() {
+        let (app, root) = test_app();
+        for i in 0..MAX_ACTIVE_STAGES {
+            let ts = format!("2026-12-02-00-00-{i:02}");
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    &format!("/v1/snapshots/{ts}"),
+                    Some("secret"),
+                    vec![]
+                )
+                .await
+                .status(),
+                StatusCode::CREATED
+            );
+        }
+        // Duplicate of an existing stage still returns 409 Conflict.
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/snapshots/2026-12-02-00-00-00",
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        // Exceeding MAX_ACTIVE_STAGES returns 429 Too Many Requests.
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/snapshots/2026-12-02-00-01-00",
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Aborting one stage frees a slot.
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                "/v1/snapshots/2026-12-02-00-00-00",
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/snapshots/2026-12-02-00-01-00",
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+
+        // Over-quota namespace rejects snapshot_start with 507 Insufficient Storage.
+        let tight_root = env::temp_dir().join(format!("barkup-stage-quota-{}", random(14)));
+        init_layout(&tight_root).await.unwrap();
+        std::fs::write(tight_root.join("SignalBackups/occupied"), vec![0u8; 32]).unwrap();
+        let tight_app = routes(App {
+            root: tight_root.clone(),
+            cap_root: Arc::new(open_cap_dir(&tight_root).unwrap()),
+            auth: Arc::new(Auth {
+                static_token: Some(hash("secret")),
+                state: tight_root.join(".devices.json"),
+                cap_state: Arc::new(open_cap_dir(&tight_root).unwrap()),
+                lock: Mutex::new(()),
+            }),
+            serial: Arc::new(Mutex::new(())),
+            max: 16,
+            retention: 2,
+        });
+        assert_eq!(
+            call(
+                &tight_app,
+                "POST",
+                "/v1/snapshots/2026-12-02-00-02-00",
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(tight_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_endpoints_unblock_prune_and_protect_finalized_snapshots() {
+        let (app, root) = test_app();
+
+        // Create an orphaned media file that prune should eventually delete.
+        let orphan = "bb".repeat(32);
+        std::fs::create_dir_all(root.join("SignalBackups/files/bb")).unwrap();
+        std::fs::write(root.join("SignalBackups/files/bb").join(&orphan), b"orphan").unwrap();
+
+        // Start and partially patch a media upload -> blocks prune with 409.
+        let media = "cc".repeat(32);
+        let start = call(
+            &app,
+            "POST",
+            "/v1/uploads",
+            Some("secret"),
+            serde_json::to_vec(&json!({"name": media, "length": 10})).unwrap(),
+        )
+        .await;
+        assert_eq!(start.status(), StatusCode::CREATED);
+        let start: Value =
+            serde_json::from_slice(&to_bytes(start.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let upload_id = start["id"].as_str().unwrap();
+        assert_eq!(
+            call(&app, "POST", "/v1/files/prune", Some("secret"), vec![])
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // DELETE /v1/uploads/{id} is idempotent (204 then 404).
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/v1/uploads/{upload_id}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/v1/uploads/{upload_id}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &app,
+                "HEAD",
+                &format!("/v1/uploads/{upload_id}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Finalize a valid snapshot first so we can verify DELETE /v1/snapshots/{ts} never touches it.
+        let finalized_ts = "2026-12-03-01-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{finalized_ts}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        for (member, bytes) in [
+            ("metadata", b"meta".to_vec()),
+            ("main", b"main".to_vec()),
+            ("files", vec![]),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/v1/snapshots/{finalized_ts}/{member}"),
+                    Some("secret"),
+                    bytes
+                )
+                .await
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{finalized_ts}/finalize"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+
+        // Start a staged snapshot + staged member upload -> blocks prune with 409.
+        let staged_ts = "2026-12-03-02-00-00";
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/snapshots/{staged_ts}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let member_upload = call(
+            &app,
+            "POST",
+            &format!("/v1/snapshots/{staged_ts}/uploads/main"),
+            Some("secret"),
+            serde_json::to_vec(&json!({"length": 16})).unwrap(),
+        )
+        .await;
+        assert_eq!(member_upload.status(), StatusCode::CREATED);
+        assert_eq!(
+            call(&app, "POST", "/v1/files/prune", Some("secret"), vec![])
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // DELETE /v1/snapshots/{staged_ts} deletes stage + member uploads, returns 204 then 404.
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/v1/snapshots/{staged_ts}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/v1/snapshots/{staged_ts}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // DELETE /v1/snapshots/{finalized_ts} never deletes a finalized snapshot!
+        assert_eq!(
+            call(
+                &app,
+                "DELETE",
+                &format!("/v1/snapshots/{finalized_ts}"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("/v1/snapshots/{finalized_ts}/main"),
+                Some("secret"),
+                vec![]
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Now prune succeeds immediately without waiting 7 days!
+        let pruned = call(&app, "POST", "/v1/files/prune", Some("secret"), vec![]).await;
+        assert_eq!(pruned.status(), StatusCode::OK);
+        let report: Value =
+            serde_json::from_slice(&to_bytes(pruned.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(report["removed_bytes"], 6);
+        assert!(!root.join("SignalBackups/files/bb").join(orphan).exists());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

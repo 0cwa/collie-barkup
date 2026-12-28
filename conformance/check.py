@@ -36,6 +36,7 @@ check_object(load("bootstrap.json"), "bootstrap.schema.json")
 check_object(load("pair-redeem.json"), "pair-redeem.schema.json")
 check_object(load("upload-create.json"), "upload-create.schema.json")
 check_object(load("upload-session.json"), "upload-session.schema.json")
+check_object(load("snapshot-member-upload.json"), "snapshot-member-upload.schema.json")
 inventory = load("inventory.json")
 check_object(inventory, "inventory.schema.json")
 for name, size in inventory["files"].items():
