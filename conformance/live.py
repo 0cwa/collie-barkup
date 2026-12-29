@@ -58,12 +58,12 @@ def validate(value, schema_file):
     return True
 
 
-def call(url, method="GET", token=None, body=None):
+def call(url, method="GET", token=None, body=None, content_type="application/json"):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token
-    if body is not None:
-        headers["Content-Type"] = "application/json"
+    if body is not None and content_type is not None:
+        headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=4) as response:
@@ -124,7 +124,50 @@ with tempfile.TemporaryDirectory(prefix="barkup-conformance-") as data:
         upload_body = json.dumps({"name": "0" * 64, "length": 1}).encode()
         status, body = call(base + "/v1/uploads", "POST", secret, upload_body)
         assert status == 201
+        upload_session = json.loads(body)
+        validate(upload_session, "upload-session.schema.json")
+        checks += 1
+        upload_id = upload_session["id"]
+        status, _ = call(base + f"/v1/uploads/{upload_id}", "DELETE", secret)
+        assert status == 204
+        status, _ = call(base + f"/v1/uploads/{upload_id}", "DELETE", secret)
+        assert status == 404
+        checks += 1
+        ts = "2026-12-01-12-00-00"
+        status, _ = call(base + f"/v1/snapshots/{ts}", "POST", secret)
+        assert status == 201
+        for member, payload in (
+            ("metadata", b"meta"),
+            ("main", b"main"),
+            ("files", b""),
+            ("collie-settings", b"CSET\x01ok"),
+        ):
+            status, _ = call(
+                base + f"/v1/snapshots/{ts}/{member}",
+                "PUT",
+                secret,
+                payload,
+                content_type="application/octet-stream",
+            )
+            assert status == 204
+        status, _ = call(base + f"/v1/snapshots/{ts}/finalize", "POST", secret)
+        assert status == 201
+        status, body = call(base + f"/v1/snapshots/{ts}/collie-settings", "GET", secret)
+        assert status == 200 and body == b"CSET\x01ok"
+        checks += 1
+        ts_abort = "2026-12-01-12-00-01"
+        status, _ = call(base + f"/v1/snapshots/{ts_abort}", "POST", secret)
+        assert status == 201
+        member_req = json.dumps({"length": 8}).encode()
+        status, body = call(base + f"/v1/snapshots/{ts_abort}/uploads/main", "POST", secret, member_req)
+        assert status == 201
         validate(json.loads(body), "upload-session.schema.json")
+        status, _ = call(base + f"/v1/snapshots/{ts_abort}", "DELETE", secret)
+        assert status == 204
+        status, _ = call(base + f"/v1/snapshots/{ts_abort}", "DELETE", secret)
+        assert status == 404
+        status, _ = call(base + "/v1/files/prune", "POST", secret)
+        assert status == 200
         checks += 1
         status, body = call(base + "/v1/snapshots", token=secret)
         assert status == 200
@@ -135,5 +178,5 @@ with tempfile.TemporaryDirectory(prefix="barkup-conformance-") as data:
         stdout, stderr = server.communicate(timeout=5)
         logs = stdout + stderr
         assert secret.encode() not in logs and bootstrap["token"].encode() not in logs and pairing["token"].encode() not in logs
-assert checks >= 8, "the live suite must exercise every configured conformance behavior"
+assert checks >= 11, "the live suite must exercise every configured conformance behavior"
 print(f"live conformance checks passed: {checks} exercised behaviors")
