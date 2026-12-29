@@ -1731,7 +1731,7 @@ fn ensure_file_atomic_at(
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    mode as libc::mode_t,
+                    mode as libc::c_uint,
                 )
             };
             if fd >= 0 {
